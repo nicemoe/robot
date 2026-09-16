@@ -16,6 +16,19 @@ import (
 // Dispatch 处理一次调用
 type Dispatch func(ctx context.Context, call *Call) *Result
 
+// Options 建客户端要的参数
+type Options struct {
+	// 后端的反向 WebSocket 地址
+	URL string
+	// 拨过去时带的机器人标识和令牌
+	BotID string
+	Token string
+	// 后端不在时最多攒多少帧，超了丢最老的
+	Buffer int
+	// 同时处理多少次后端调用
+	Concurrency int
+}
+
 // Client 连后端的反向 WebSocket 客户端，断了自己重连
 type Client struct {
 	url    string
@@ -23,6 +36,9 @@ type Client struct {
 	token  string
 	limit  int
 	handle Dispatch
+
+	// 同时处理多少次调用的令牌桶，拿不到就先不读下一帧
+	slots chan struct{}
 
 	// 后端连上时叫一声，让调用方补一帧 ready
 	greet func()
@@ -35,9 +51,20 @@ type Client struct {
 	dropped int
 }
 
-// New 建一个反向 WS 客户端。limit 是后端不在时最多攒多少条
-func New(url, botID, token string, limit int, handle Dispatch) *Client {
-	return &Client{url: url, botID: botID, token: token, limit: limit, handle: handle}
+// New 建一个反向 WS 客户端
+func New(opts Options, handle Dispatch) *Client {
+	if opts.Buffer <= 0 {
+		opts.Buffer = 1000
+	}
+	if opts.Concurrency <= 0 {
+		opts.Concurrency = 64
+	}
+
+	return &Client{
+		url: opts.URL, botID: opts.BotID, token: opts.Token,
+		limit: opts.Buffer, handle: handle,
+		slots: make(chan struct{}, opts.Concurrency),
+	}
 }
 
 // Greet 定后端连上时要补发什么，通常是一帧 ready
@@ -99,7 +126,18 @@ func (c *Client) once(ctx context.Context) error {
 			return err
 		}
 
-		go c.serve(ctx, &call)
+		// 占一个位子再开工。满了就停在这儿不读下一帧，让 TCP 把压力顶回后端
+		select {
+		case c.slots <- struct{}{}:
+		case <-ctx.Done():
+			c.detach()
+			return ctx.Err()
+		}
+
+		go func() {
+			defer func() { <-c.slots }()
+			c.serve(ctx, &call)
+		}()
 	}
 }
 

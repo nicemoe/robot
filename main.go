@@ -98,8 +98,13 @@ func run(cfg *config.Config) error {
 		credits: book.NewCredits(),
 	}
 
-	relay.down = wire.New(cfg.Backend.URL, cfg.AppID, cfg.Backend.AccessToken,
-		cfg.Backend.Buffer, relay.Dispatch)
+	relay.down = wire.New(wire.Options{
+		URL:         cfg.Backend.URL,
+		BotID:       cfg.AppID,
+		Token:       cfg.Backend.AccessToken,
+		Buffer:      cfg.Backend.Buffer,
+		Concurrency: cfg.Backend.Concurrency,
+	}, relay.Dispatch)
 
 	// ready 里装的是「机器人是谁」，后端要靠它认出 @ 自己的消息
 	ready := func() {

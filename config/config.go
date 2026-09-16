@@ -16,11 +16,10 @@ type Backend struct {
 	AccessToken string `yaml:"access_token"`
 	// 断线后隔几秒重连
 	Reconnect int `yaml:"reconnect"`
-	// 后端不在时最多攒多少条事件，超了丢最老的
-	//
-	// 攒着是为了后端重启那几秒不丢消息。给上限是因为后端要是长时间不回来，
-	// 无限攒下去就是等着被 OOM —— 丢最老的并记一笔，比整个进程死掉强。
+	// 后端不在时最多攒多少条事件，超了丢最老的并记一笔
 	Buffer int `yaml:"buffer"`
+	// 同时处理多少次后端调用，满了就先不读下一帧
+	Concurrency int `yaml:"concurrency"`
 }
 
 // Log 日志的级别和落盘
@@ -91,6 +90,9 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.Backend.Buffer <= 0 {
 		cfg.Backend.Buffer = 1000
+	}
+	if cfg.Backend.Concurrency <= 0 {
+		cfg.Backend.Concurrency = 64
 	}
 	return &cfg, nil
 }
