@@ -56,6 +56,23 @@ func main() {
 	}
 }
 
+// sweep 定期清掉过期的被动回复凭据
+//
+// 不清的话，机器人待过的每个会话都会在表里留一条，一直涨到进程重启。
+func sweep(ctx context.Context, credits *book.Credits, every time.Duration) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			credits.Sweep()
+		}
+	}
+}
+
 // run 三件事一起跑：收 QQ 的事件、连后端、定期把群名册落盘
 func run(cfg *config.Config) error {
 	logs.Info("启动", "robot %s，app_id=%s", version, cfg.AppID)
@@ -76,7 +93,10 @@ func run(cfg *config.Config) error {
 	self := book.OpenIdentity(filepath.Join(cfg.DataDir, "bot.json"), cfg.AppID)
 	client := qq.New(cfg)
 
-	relay := &Relay{client: client, sub: sub, book: roster, self: self}
+	relay := &Relay{
+		client: client, sub: sub, book: roster, self: self,
+		credits: book.NewCredits(),
+	}
 
 	relay.down = wire.New(cfg.Backend.URL, cfg.AppID, cfg.Backend.AccessToken,
 		cfg.Backend.Buffer, relay.Dispatch)
@@ -115,6 +135,7 @@ func run(cfg *config.Config) error {
 	delay := time.Duration(cfg.Backend.Reconnect) * time.Second
 	go relay.down.Run(ctx, delay)
 	go roster.Run(ctx, 30*time.Second)
+	go sweep(ctx, relay.credits, time.Minute)
 
 	err = relay.gateway.Run(ctx, delay)
 	roster.Flush()

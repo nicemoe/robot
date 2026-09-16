@@ -40,6 +40,21 @@ type Call struct {
 	Method string          `json:"method"`
 	Path   string          `json:"path"`
 	Body   json.RawMessage `json:"body,omitempty"`
+	// 写 "auto" 让 robot 补上这个会话还没过期的被动回复凭据
+	//
+	// 在**信封上而不是 body 里**：body 永远是纯 QQ 格式，这是给 robot 的指令，
+	// 不是给 QQ 的字段。不写就一个字节不改。
+	Passive string `json:"passive,omitempty"`
+}
+
+// Passive 这次调用有没有用上被动回复凭据
+//
+// Used 为 false 表示这条烧的是主动消息额度 —— 要额度，也要过审。做推送的盯着它。
+type Passive struct {
+	Used    bool   `json:"used"`
+	Seq     int    `json:"seq,omitempty"`
+	MsgID   string `json:"msg_id,omitempty"`
+	EventID string `json:"event_id,omitempty"`
 }
 
 // Result 回执（robot → 后端）
@@ -53,6 +68,8 @@ type Result struct {
 	Status int             `json:"status"`
 	Body   json.RawMessage `json:"body,omitempty"`
 	Trace  string          `json:"trace,omitempty"`
+	// 只有请求里写了 passive:"auto" 才有，如实说这条走的哪条路
+	Passive *Passive `json:"passive,omitempty"`
 }
 
 // OK 一次成功转发的回执

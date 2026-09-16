@@ -12,13 +12,14 @@ import (
 	"robot/wire"
 )
 
-// Relay 把 QQ 的事件转给后端，顺手维护群名册
+// Relay 把 QQ 的事件转给后端，顺手维护群名册和被动回复凭据
 type Relay struct {
 	client  *qq.Client
 	gateway *qq.Gateway
 	sub     *qq.Subscription
 	book    *book.Book
 	self    *book.Identity
+	credits *book.Credits
 	down    *wire.Client
 }
 
@@ -38,9 +39,9 @@ func (r *Relay) Handle(frame *qq.Payload) {
 	}
 }
 
-// observe 从事件里捞群名册要的东西
+// observe 从事件里捞群名册和被动回复凭据要的东西
 //
-// **只读**。载荷原样转给后端，这里解出来的只喂给名册。
+// **只读**。载荷原样转给后端，这里解出来的只喂给 robot 自己的账本。
 //
 // 判据尽量不依赖事件名：任何带 group_openid 的事件都算「这个群有动静」，所以腾讯出
 // 新事件时名册照样跟得上。只有「机器人被移出」这一件必须认名字 —— 那是唯一能告诉
@@ -48,8 +49,30 @@ func (r *Relay) Handle(frame *qq.Payload) {
 func (r *Relay) observe(frame *qq.Payload) {
 	var body struct {
 		GroupOpenID string `json:"group_openid"`
+		MsgID       string `json:"id"`
+		Author      struct {
+			ID string `json:"id"`
+		} `json:"author"`
 	}
-	if json.Unmarshal(frame.Data, &body) != nil || body.GroupOpenID == "" {
+	if json.Unmarshal(frame.Data, &body) != nil {
+		return
+	}
+
+	// 记下被动回复凭据。消息给 msg_id，其余事件给最外层的 event_id
+	//
+	// 单聊没有 group_openid，会话标识是发送者的 openid —— 跟发消息时的
+	// /v2/users/{openid}/messages 那一段对齐，取用时才对得上
+	kind, scene := "groups", body.GroupOpenID
+	if scene == "" {
+		kind, scene = "users", body.Author.ID
+	}
+	if body.MsgID != "" {
+		r.credits.Message(kind, scene, body.MsgID)
+	} else {
+		r.credits.Event(kind, scene, frame.ID)
+	}
+
+	if body.GroupOpenID == "" {
 		return
 	}
 
@@ -121,7 +144,9 @@ func (r *Relay) Dispatch(ctx context.Context, call *wire.Call) *wire.Result {
 		return r.internal(call)
 	}
 
-	resp, err := r.client.Do(ctx, call.Method, call.Path, call.Body)
+	body, used := r.borrow(call)
+
+	resp, err := r.client.Do(ctx, call.Method, call.Path, body)
 	if err != nil {
 		logs.Error("调用", "%s %s 失败: %v", call.Method, call.Path, err)
 		return wire.Failed(call.Echo, err.Error())
@@ -135,7 +160,84 @@ func (r *Relay) Dispatch(ctx context.Context, call *wire.Call) *wire.Result {
 	}
 
 	// HTTP 错误不折成 robot 的错误：后端要看见 QQ 的 err_code
-	return wire.OK(call.Echo, resp)
+	out := wire.OK(call.Echo, resp)
+	out.Passive = used
+	return out
+}
+
+// borrow 按需给这次调用补上被动回复凭据
+//
+// 只有后端在信封上写了 `passive: "auto"` 才动用 —— 默认一个字节不改，透传承诺不破。
+// body 里自己写了 msg_id / event_id 的也不碰：那是调用方明确要用哪条凭据。
+//
+// 凭据是「这个会话最近一条消息」留下的，跟这次要发的内容未必有关系。这本质上是
+// 借用别人那条消息的免费额度：QQ 只校验凭据有效、在窗口内、msg_seq 不重复，
+// 不校验你是不是真在回复它。所以要显式开，而且回执里如实告诉后端走的哪条路。
+func (r *Relay) borrow(call *wire.Call) (json.RawMessage, *wire.Passive) {
+	if call.Passive != "auto" {
+		return call.Body, nil
+	}
+
+	kind, scene := target(call.Path)
+	if scene == "" {
+		return call.Body, nil
+	}
+
+	var body map[string]json.RawMessage
+	if len(call.Body) > 0 && json.Unmarshal(call.Body, &body) != nil {
+		return call.Body, nil
+	}
+	if body == nil {
+		body = map[string]json.RawMessage{}
+	}
+	if _, ok := body["msg_id"]; ok {
+		return call.Body, nil
+	}
+	if _, ok := body["event_id"]; ok {
+		return call.Body, nil
+	}
+
+	msgID, eventID, seq := r.credits.Take(scene)
+	if msgID == "" && eventID == "" {
+		// 没凭据可借，这条只能走主动消息 —— 要额度也要过审
+		logs.Debug("调用", "%s/%s 没有可用凭据，这条走主动消息", kind, scene)
+		return call.Body, &wire.Passive{Used: false}
+	}
+
+	if msgID != "" {
+		body["msg_id"], _ = json.Marshal(msgID)
+	} else {
+		body["event_id"], _ = json.Marshal(eventID)
+	}
+	body["msg_seq"], _ = json.Marshal(seq)
+
+	patched, err := json.Marshal(body)
+	if err != nil {
+		return call.Body, nil
+	}
+
+	logs.Debug("调用", "%s/%s 借用凭据，第 %d 次", kind, scene, seq)
+	return patched, &wire.Passive{Used: true, Seq: seq, MsgID: msgID, EventID: eventID}
+}
+
+// target 从接口路径里认出这是发给哪个会话
+//
+// 只认发消息那条路径：/v2/groups/{openid}/messages 和 /v2/users/{openid}/messages。
+// 别的接口没有「会话」这个概念，也就无从借凭据。
+func target(path string) (kind, scene string) {
+	rest, ok := strings.CutPrefix(path, "/v2/")
+	if !ok {
+		return "", ""
+	}
+
+	parts := strings.Split(rest, "/")
+	if len(parts) != 3 || parts[2] != "messages" {
+		return "", ""
+	}
+	if parts[0] != "groups" && parts[0] != "users" {
+		return "", ""
+	}
+	return parts[0], parts[1]
 }
 
 // internal robot 自己的接口，装 QQ 没有的东西
@@ -143,6 +245,25 @@ func (r *Relay) internal(call *wire.Call) *wire.Result {
 	switch strings.TrimSuffix(call.Path, "/") {
 	case "/robot/groups":
 		return reply(call.Echo, map[string]any{"groups": r.book.List()})
+
+	case "/robot/passive":
+		// 这个会话还能免费回几次。只看不动，用掉一次是发消息时的事
+		//
+		// 做推送的可以先问一句：还有额度就蹭，没有就自己决定要不要烧主动消息配额。
+		var in struct {
+			Scene string `json:"scene"`
+		}
+		json.Unmarshal(call.Body, &in)
+		if in.Scene == "" {
+			return wire.Failed(call.Echo, "要给 scene：群 openid 或者单聊对方的 openid")
+		}
+
+		left, expires := r.credits.Left(in.Scene)
+		out := map[string]any{"scene": in.Scene, "left": left}
+		if !expires.IsZero() {
+			out["expires_at"] = expires.Unix()
+		}
+		return reply(call.Echo, out)
 
 	case "/robot/status":
 		name, id := r.gateway.Self()
