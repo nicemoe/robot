@@ -12,6 +12,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"robot/logs"
 )
 
 // Group 名册里的一个群
@@ -141,13 +143,26 @@ func (b *Book) Flush() error {
 		return nil
 	}
 
-	list := make([]*Group, 0, len(b.items))
+	// 复制值再出锁。存指针的话 Touch 和 Describe 会在下面序列化的同时改这些字段
+	list := make([]Group, 0, len(b.items))
 	for _, one := range b.items {
-		list = append(list, one)
+		list = append(list, *one)
 	}
 	b.dirty = false
 	b.mu.Unlock()
 
+	if err := b.save(list); err != nil {
+		// 没落成就标回脏的，下一轮重试
+		b.mu.Lock()
+		b.dirty = true
+		b.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// save 把快照写进文件
+func (b *Book) save(list []Group) error {
 	raw, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
 		return err
@@ -165,6 +180,13 @@ func (b *Book) Flush() error {
 	return os.Rename(temp, b.path)
 }
 
+// report 落盘没成就说一声
+func (b *Book) report(err error) {
+	if err != nil {
+		logs.Error("名册", "落盘失败: %v", err)
+	}
+}
+
 // Run 每隔一段时间落一次盘，退出前再落一次
 func (b *Book) Run(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
@@ -173,10 +195,10 @@ func (b *Book) Run(ctx context.Context, interval time.Duration) {
 	for {
 		select {
 		case <-ctx.Done():
-			b.Flush()
+			b.report(b.Flush())
 			return
 		case <-ticker.C:
-			b.Flush()
+			b.report(b.Flush())
 		}
 	}
 }
