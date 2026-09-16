@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -47,7 +48,7 @@ type Payload struct {
 // Handler 收到一个事件，frame 是原样的下行帧
 type Handler func(frame *Payload)
 
-// State 网关连没连上，断了告诉后端一声，省得它往一条死连接上发东西
+// State 网关通断的回调
 type State func(up bool, reason string)
 
 // Gateway 一条到 QQ 的 WSS 长连，断了自己重连
@@ -57,9 +58,10 @@ type Gateway struct {
 	handle  Handler
 	notify  State
 
-	// session 和 seq 留着断线后 resume，被 InvalidSession 清掉就重新 identify
+	// session 和 seq 留着断线后 resume，被 InvalidSession 清掉就重新 identify。
+	// seq 是原子的：pump 写它，beat 在另一条 goroutine 里读
 	session string
-	seq     uint32
+	seq     atomic.Uint32
 	// 上一次是异常断开。续连成功要不要出声看它 —— 服务端例行要求的重连很频繁，
 	// 那种成功了不值得打扰人；异常断开之后不给个「连回来了」却会让人以为还挂着
 	broke bool
@@ -78,8 +80,7 @@ func NewGateway(client *Client, intents int, handle Handler, notify State) *Gate
 
 // Run 连上去收事件，断线重连，直到 ctx 取消
 //
-// 服务端主动要求的重连不退避：那是例行动作，而且 resume 会把断开期间的事件补回来，
-// 等 delay 只是白白多几秒收不到消息。异常断开才退避，免得对着挂掉的服务端猛打。
+// 服务端主动要求的重连（op 7）不退避，异常断开按 delay 退避。
 func (g *Gateway) Run(ctx context.Context, delay time.Duration) error {
 	for {
 		err := g.once(ctx)
@@ -182,7 +183,7 @@ func (g *Gateway) once(ctx context.Context) error {
 		return err
 	}
 
-	// 服务端没给间隔就按 30 秒兜底，免得下面的读超时算成 0（等于没有超时）
+	// 服务端没给间隔就按 30 秒兜底
 	interval := time.Duration(greeting.HeartbeatInterval) * time.Millisecond
 	if interval <= 0 {
 		interval = 30 * time.Second
@@ -202,11 +203,11 @@ func (g *Gateway) handshake(ctx context.Context) error {
 	bearer := "QQBot " + token
 
 	if g.session != "" {
-		logs.Debug("网关", "续连 session=%s seq=%d", g.session, g.seq)
+		logs.Debug("网关", "续连 session=%s seq=%d", g.session, g.seq.Load())
 		return g.send(opResume, map[string]any{
 			"token":      bearer,
 			"session_id": g.session,
-			"seq":        g.seq,
+			"seq":        g.seq.Load(),
 		})
 	}
 
@@ -220,10 +221,7 @@ func (g *Gateway) handshake(ctx context.Context) error {
 
 // pump 读循环，读到连接出错为止
 //
-// 每读到一帧就把读超时往后推。QQ 至少会按心跳间隔回 ACK，所以连着两个间隔什么都
-// 没收到就是这条连接已经死了。不设这个超时的话，中间隔着代理时会很难受：代理把
-// 上游断了、本地 socket 还留着，读永远阻塞、心跳写进空气也「成功」，于是 robot
-// 以为一切正常，实际上再也收不到任何事件 —— 没有报错，没有重连，就是静悄悄地聋了。
+// 每读到一帧就把读超时往后推两个心跳间隔。
 func (g *Gateway) pump(conn *websocket.Conn, interval time.Duration) error {
 	idle := 2 * interval
 
@@ -242,7 +240,7 @@ func (g *Gateway) pump(conn *websocket.Conn, interval time.Duration) error {
 
 		switch frame.OP {
 		case opDispatch:
-			g.seq = frame.Seq
+			g.seq.Store(frame.Seq)
 			switch frame.Type {
 			case "READY":
 				g.online(frame.Data)
@@ -255,7 +253,7 @@ func (g *Gateway) pump(conn *websocket.Conn, interval time.Duration) error {
 		case opHeartbeatACK:
 			// 平时没什么好说的，但排查「连着却收不到事件」时这一行是唯一能证明
 			// 连接还活着的证据
-			logs.Debug("网关", "心跳 ACK，seq=%d", g.seq)
+			logs.Debug("网关", "心跳 ACK，seq=%d", g.seq.Load())
 
 		case opReconnect:
 			return errReconnect
@@ -264,7 +262,8 @@ func (g *Gateway) pump(conn *websocket.Conn, interval time.Duration) error {
 			// 手上有 session 就说明刚才发的是 Resume。续连被拒很正常 —— 会话过期了，
 			// 下一轮重新鉴权就好，不值得惊动人
 			resuming := g.session != ""
-			g.session, g.seq = "", 0
+			g.session = ""
+			g.seq.Store(0)
 			if resuming {
 				return fmt.Errorf("resume rejected, will re-identify")
 			}
@@ -334,7 +333,7 @@ func (g *Gateway) beat(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := g.send(opHeartbeat, g.seq); err != nil {
+			if err := g.send(opHeartbeat, g.seq.Load()); err != nil {
 				return
 			}
 		}

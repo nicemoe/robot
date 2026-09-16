@@ -110,7 +110,7 @@ func run(cfg *config.Config) error {
 		}))
 	}
 
-	// 网关通断要告诉后端一声，省得它往一条死连接上发东西
+	// 网关通断告诉后端一声
 	relay.gateway = qq.NewGateway(client, sub.Intents, relay.Handle,
 		func(up bool, reason string) {
 			if up {
@@ -120,8 +120,7 @@ func run(cfg *config.Config) error {
 			relay.down.Send(wire.GatewayState(false, reason))
 		})
 
-	// 后端重启是常事，而网关早就就绪了不会再触发一次。它连上来时补一帧，
-	// 否则后端永远等不到 ready，也就不知道机器人自己是谁
+	// 后端连上来时补一帧 ready
 	relay.down.Greet(func() {
 		if relay.gateway.Up() {
 			ready()

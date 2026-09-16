@@ -156,7 +156,7 @@ func (c *Client) Do(
 
 	out := &Response{Status: resp.StatusCode, Trace: resp.Header.Get("X-Tps-trace-ID")}
 
-	// 空包体（204 那种）不塞进去，免得后端拿到一个不是 JSON 的 body
+	// 空包体（204 那种）不塞进去
 	if len(bytes.TrimSpace(raw)) > 0 {
 		out.Body = json.RawMessage(raw)
 	}

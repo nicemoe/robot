@@ -25,9 +25,6 @@ type Client struct {
 	handle Dispatch
 
 	// 后端连上时叫一声，让调用方补一帧 ready
-	//
-	// 网关通断是**事件**，而后端是随时可能重启的。它连上来时网关多半早就就绪了，
-	// 不补这一帧的话后端永远等不到 ready，也就不知道机器人自己是谁。
 	greet func()
 
 	mu   sync.Mutex
@@ -90,8 +87,7 @@ func (c *Client) once(ctx context.Context) error {
 	if err := c.attach(conn); err != nil {
 		return err
 	}
-	// 补发 ready 要排在攒着的事件后面：后端先看到「机器人是谁」再处理积压更顺，
-	// 但积压那些本来就是更早发生的，顺序不能倒
+	// 排在积压的事件后面
 	if c.greet != nil {
 		c.greet()
 	}
@@ -174,14 +170,11 @@ func (c *Client) Send(frame any) error {
 	return c.write(raw)
 }
 
-// hold 攒一帧。满了丢最老的并计数
-//
-// 攒着是为了后端重启那几秒不丢消息。给上限是因为后端要是长时间不回来，无限攒下去
-// 就是等着被 OOM —— 丢最老的并记一笔，比整个进程死掉强。调用方已经持锁。
+// hold 攒一帧，满了丢最老的并计数。调用方已经持锁
 func (c *Client) hold(raw []byte) {
 	if len(c.queued) >= c.limit {
 		drop := len(c.queued) - c.limit + 1
-		// 原地前移复用底层数组，`c.queued[drop:]` 那种写法会让老数组一直挂着不回收
+		// 原地前移复用底层数组
 		c.queued = append(c.queued[:0], c.queued[drop:]...)
 		c.dropped += drop
 	}
