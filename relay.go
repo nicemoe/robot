@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync"
 
 	"robot/book"
 	"robot/logs"
@@ -21,6 +22,33 @@ type Relay struct {
 	self    *book.Identity
 	credits *book.Credits
 	down    *wire.Client
+
+	// 正在回查的项，键是 "info:群" 或 "state:群"
+	mu       sync.Mutex
+	inFlight map[string]bool
+}
+
+// once 起一个回查协程，同名的还没回来就不重复起
+func (r *Relay) once(key string, job func()) {
+	r.mu.Lock()
+	if r.inFlight == nil {
+		r.inFlight = map[string]bool{}
+	}
+	if r.inFlight[key] {
+		r.mu.Unlock()
+		return
+	}
+	r.inFlight[key] = true
+	r.mu.Unlock()
+
+	go func() {
+		defer func() {
+			r.mu.Lock()
+			delete(r.inFlight, key)
+			r.mu.Unlock()
+		}()
+		job()
+	}()
 }
 
 // Handle 收到一条 QQ 事件
@@ -82,11 +110,12 @@ func (r *Relay) observe(frame *qq.Payload) {
 		return
 	}
 
-	if r.book.Touch(body.GroupOpenID) {
-		go r.describe(body.GroupOpenID)
+	group := body.GroupOpenID
+	if r.book.Touch(group) {
+		r.once("info:"+group, func() { r.describe(group) })
 	}
 	if r.self.OpenID() == "" {
-		go r.learn(body.GroupOpenID)
+		r.once("state:"+group, func() { r.learn(group) })
 	}
 }
 
@@ -167,12 +196,8 @@ func (r *Relay) Dispatch(ctx context.Context, call *wire.Call) *wire.Result {
 
 // borrow 按需给这次调用补上被动回复凭据
 //
-// 只有后端在信封上写了 `passive: "auto"` 才动用 —— 默认一个字节不改，透传承诺不破。
-// body 里自己写了 msg_id / event_id 的也不碰：那是调用方明确要用哪条凭据。
-//
-// 凭据是「这个会话最近一条消息」留下的，跟这次要发的内容未必有关系。这本质上是
-// 借用别人那条消息的免费额度：QQ 只校验凭据有效、在窗口内、msg_seq 不重复，
-// 不校验你是不是真在回复它。所以要显式开，而且回执里如实告诉后端走的哪条路。
+// 只有后端在信封上写了 `passive: "auto"` 才动用。body 里自己写了 msg_id / event_id
+// 的不碰，那是调用方指定了要用哪条。走没走成都在回执的 passive 里说明。
 func (r *Relay) borrow(call *wire.Call) (json.RawMessage, *wire.Passive) {
 	if call.Passive != "auto" {
 		return call.Body, nil
