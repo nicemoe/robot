@@ -24,6 +24,12 @@ type Client struct {
 	limit  int
 	handle Dispatch
 
+	// 后端连上时叫一声，让调用方补一帧 ready
+	//
+	// 网关通断是**事件**，而后端是随时可能重启的。它连上来时网关多半早就就绪了，
+	// 不补这一帧的话后端永远等不到 ready，也就不知道机器人自己是谁。
+	greet func()
+
 	mu   sync.Mutex
 	conn *websocket.Conn
 	// 后端不在时攒着的帧，已经序列化好了
@@ -36,6 +42,9 @@ type Client struct {
 func New(url, botID, token string, limit int, handle Dispatch) *Client {
 	return &Client{url: url, botID: botID, token: token, limit: limit, handle: handle}
 }
+
+// Greet 定后端连上时要补发什么，通常是一帧 ready
+func (c *Client) Greet(hook func()) { c.greet = hook }
 
 // Run 连上去收调用，断线按 delay 重连，直到 ctx 取消
 func (c *Client) Run(ctx context.Context, delay time.Duration) error {
@@ -80,6 +89,11 @@ func (c *Client) once(ctx context.Context) error {
 	logs.Info("后端", "已连上 %s", c.url)
 	if err := c.attach(conn); err != nil {
 		return err
+	}
+	// 补发 ready 要排在攒着的事件后面：后端先看到「机器人是谁」再处理积压更顺，
+	// 但积压那些本来就是更早发生的，顺序不能倒
+	if c.greet != nil {
+		c.greet()
 	}
 
 	for {

@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -63,7 +64,8 @@ func run(cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
-	logs.Info("启动", "订了 %d 个事件，intents=0x%X", len(sub.Names()), sub.Intents)
+	logs.Info("启动", "订了 %d 个事件，intents=0x%X: %s",
+		len(sub.Names()), sub.Intents, strings.Join(sub.Names(), " "))
 
 	roster, err := book.Open(filepath.Join(cfg.DataDir, "groups.json"))
 	if err != nil {
@@ -79,19 +81,32 @@ func run(cfg *config.Config) error {
 	relay.down = wire.New(cfg.Backend.URL, cfg.AppID, cfg.Backend.AccessToken,
 		cfg.Backend.Buffer, relay.Dispatch)
 
+	// ready 里装的是「机器人是谁」，后端要靠它认出 @ 自己的消息
+	ready := func() {
+		name, id := relay.gateway.Self()
+		relay.down.Send(wire.Ready(map[string]any{
+			"bot": cfg.AppID, "name": name, "gateway_id": id,
+			"openid": self.OpenID(), "version": version,
+		}))
+	}
+
 	// 网关通断要告诉后端一声，省得它往一条死连接上发东西
 	relay.gateway = qq.NewGateway(client, sub.Intents, relay.Handle,
 		func(up bool, reason string) {
 			if up {
-				name, id := relay.gateway.Self()
-				relay.down.Send(wire.Ready(map[string]any{
-					"bot": cfg.AppID, "name": name, "gateway_id": id,
-					"openid": self.OpenID(), "version": version,
-				}))
+				ready()
 				return
 			}
 			relay.down.Send(wire.GatewayState(false, reason))
 		})
+
+	// 后端重启是常事，而网关早就就绪了不会再触发一次。它连上来时补一帧，
+	// 否则后端永远等不到 ready，也就不知道机器人自己是谁
+	relay.down.Greet(func() {
+		if relay.gateway.Up() {
+			ready()
+		}
+	})
 
 	ctx, stop := signal.NotifyContext(
 		context.Background(), os.Interrupt, syscall.SIGTERM)

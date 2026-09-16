@@ -182,9 +182,15 @@ func (g *Gateway) once(ctx context.Context) error {
 		return err
 	}
 
-	go g.beat(ctx, time.Duration(greeting.HeartbeatInterval)*time.Millisecond)
+	// 服务端没给间隔就按 30 秒兜底，免得下面的读超时算成 0（等于没有超时）
+	interval := time.Duration(greeting.HeartbeatInterval) * time.Millisecond
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
 
-	return g.pump(conn)
+	go g.beat(ctx, interval)
+
+	return g.pump(conn, interval)
 }
 
 // handshake 有会话就续，没有就重新鉴权
@@ -206,20 +212,33 @@ func (g *Gateway) handshake(ctx context.Context) error {
 
 	logs.Debug("网关", "鉴权 intents=%d", g.intents)
 	return g.send(opIdentify, map[string]any{
-		"token":      bearer,
-		"intents":    g.intents,
-		"shard":      []int{0, 1},
-		"properties": map[string]any{},
+		"token":   bearer,
+		"intents": g.intents,
+		"shard":   []int{0, 1},
 	})
 }
 
 // pump 读循环，读到连接出错为止
-func (g *Gateway) pump(conn *websocket.Conn) error {
+//
+// 每读到一帧就把读超时往后推。QQ 至少会按心跳间隔回 ACK，所以连着两个间隔什么都
+// 没收到就是这条连接已经死了。不设这个超时的话，中间隔着代理时会很难受：代理把
+// 上游断了、本地 socket 还留着，读永远阻塞、心跳写进空气也「成功」，于是 robot
+// 以为一切正常，实际上再也收不到任何事件 —— 没有报错，没有重连，就是静悄悄地聋了。
+func (g *Gateway) pump(conn *websocket.Conn, interval time.Duration) error {
+	idle := 2 * interval
+
 	for {
+		if err := conn.SetReadDeadline(time.Now().Add(idle)); err != nil {
+			return err
+		}
+
 		frame, err := receive(conn)
 		if err != nil {
 			return err
 		}
+
+		// 排查「连着却收不到事件」时，这一行是唯一能看清 QQ 到底发了什么的地方
+		logs.Debug("网关", "收到 op=%d t=%q s=%d id=%q", frame.OP, frame.Type, frame.Seq, frame.ID)
 
 		switch frame.OP {
 		case opDispatch:
@@ -234,6 +253,9 @@ func (g *Gateway) pump(conn *websocket.Conn) error {
 			}
 
 		case opHeartbeatACK:
+			// 平时没什么好说的，但排查「连着却收不到事件」时这一行是唯一能证明
+			// 连接还活着的证据
+			logs.Debug("网关", "心跳 ACK，seq=%d", g.seq)
 
 		case opReconnect:
 			return errReconnect
