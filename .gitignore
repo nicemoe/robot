@@ -1,0 +1,20 @@
+# 你的配置，**绝不进版本库** —— 里面有 client_secret
+config.yml
+
+# 构建产物。`*~` 那条不能省 —— 目标被占用时 Go 会留个 robot.exe~ 备份，
+# 十几兆，`git add -A` 会静默把它扫进去
+robot
+robot.exe
+*~
+release/
+dist/
+
+# 日志。别写 `logs/` —— 那会把 logs 包一起挡掉；日志落在 data/ 下，下面已经挡了
+*.log
+
+# 机器人 openid 和群名册
+data/
+
+# 工具
+.idea/
+.vscode/

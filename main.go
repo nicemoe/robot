@@ -1,0 +1,107 @@
+// robot —— QQ 官方机器人的连接层。
+//
+// 它替你连 QQ 的网关、管凭证、扛断线，把官方的事件原样递给后端；后端按官方的字段
+// 发动作，robot 打到官方接口上。协议见 PROTOCOL.md。
+package main
+
+import (
+	_ "embed"
+
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"robot/book"
+	"robot/config"
+	"robot/logs"
+	"robot/qq"
+	"robot/wire"
+)
+
+//go:embed config.example.yml
+var sampleConfig []byte
+
+// version 由 CI 从 git tag 注入：-ldflags "-X main.version=v1.2.3"
+var version = "dev"
+
+func main() {
+	conf := flag.String("c", "config.yml", "config file")
+	flag.Parse()
+
+	cfg, err := config.Load(*conf)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.WriteFile(*conf, sampleConfig, 0o644); err != nil {
+			log.Fatalf("cannot write %s: %v", *conf, err)
+		}
+		log.Fatalf("no config found, wrote a template to %s, "+
+			"fill in app_id and client_secret then run again", *conf)
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	logs.Setup(cfg.Log.Level, cfg.Log.Dir, cfg.Log.Keep)
+	defer logs.Close()
+
+	if err := run(cfg); err != nil && !errors.Is(err, context.Canceled) {
+		log.Fatal(err)
+	}
+}
+
+// run 三件事一起跑：收 QQ 的事件、连后端、定期把群名册落盘
+func run(cfg *config.Config) error {
+	logs.Info("启动", "robot %s，app_id=%s", version, cfg.AppID)
+
+	sub, err := qq.Subscribe(cfg.Events)
+	if err != nil {
+		return err
+	}
+	logs.Info("启动", "订了 %d 个事件，intents=0x%X", len(sub.Names()), sub.Intents)
+
+	roster, err := book.Open(filepath.Join(cfg.DataDir, "groups.json"))
+	if err != nil {
+		return fmt.Errorf("read group book: %w", err)
+	}
+	logs.Info("名册", "共计 %d 个群", len(roster.List()))
+
+	self := book.OpenIdentity(filepath.Join(cfg.DataDir, "bot.json"), cfg.AppID)
+	client := qq.New(cfg)
+
+	relay := &Relay{client: client, sub: sub, book: roster, self: self}
+
+	relay.down = wire.New(cfg.Backend.URL, cfg.AppID, cfg.Backend.AccessToken,
+		cfg.Backend.Buffer, relay.Dispatch)
+
+	// 网关通断要告诉后端一声，省得它往一条死连接上发东西
+	relay.gateway = qq.NewGateway(client, sub.Intents, relay.Handle,
+		func(up bool, reason string) {
+			if up {
+				name, id := relay.gateway.Self()
+				relay.down.Send(wire.Ready(map[string]any{
+					"bot": cfg.AppID, "name": name, "gateway_id": id,
+					"openid": self.OpenID(), "version": version,
+				}))
+				return
+			}
+			relay.down.Send(wire.GatewayState(false, reason))
+		})
+
+	ctx, stop := signal.NotifyContext(
+		context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	delay := time.Duration(cfg.Backend.Reconnect) * time.Second
+	go relay.down.Run(ctx, delay)
+	go roster.Run(ctx, 30*time.Second)
+
+	err = relay.gateway.Run(ctx, delay)
+	roster.Flush()
+	return err
+}
