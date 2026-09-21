@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -60,11 +61,50 @@ func (r *Relay) Handle(frame *qq.Payload) {
 		return
 	}
 
+	logs.Info("事件", "%s", summary(frame))
 	r.observe(frame)
 
 	if err := r.down.Send(wire.NewEvent(frame)); err != nil {
 		logs.Error("事件", "转发 %s 失败: %v", frame.Type, err)
 	}
+}
+
+// summary 把一帧折成一行给人看的话
+//
+// 收到什么按 INFO 打。这是 robot 的主要工作内容，不打的话出问题时第一个问题
+// 「到底收到没有」就答不了。
+func summary(frame *qq.Payload) string {
+	var body struct {
+		GroupOpenID string `json:"group_openid"`
+		Content     string `json:"content"`
+		Author      struct {
+			ID       string `json:"id"`
+			Username string `json:"username"`
+		} `json:"author"`
+	}
+	if json.Unmarshal(frame.Data, &body) != nil || body.Content == "" {
+		return fmt.Sprintf("%s %s", frame.Type, logs.Brief(string(frame.Data), 120))
+	}
+
+	where := "单聊"
+	if body.GroupOpenID != "" {
+		where = "群 " + short(body.GroupOpenID)
+	}
+
+	who := body.Author.Username
+	if who == "" {
+		who = short(body.Author.ID)
+	}
+
+	return fmt.Sprintf("%s %s %s: %s", frame.Type, where, who, body.Content)
+}
+
+// short openid 太长，日志里取前八位就够认人
+func short(openid string) string {
+	if len(openid) > 8 {
+		return openid[:8]
+	}
+	return openid
 }
 
 // observe 从事件里捞群名册和被动回复凭据要的东西
@@ -181,10 +221,18 @@ func (r *Relay) Dispatch(ctx context.Context, call *wire.Call) *wire.Result {
 		return wire.Failed(call.Echo, err.Error())
 	}
 
-	if resp.Status >= http.StatusBadRequest {
+	switch kind, scene := target(call.Path); {
+	case resp.Status >= http.StatusBadRequest:
 		logs.Warn("调用", "%s %s → HTTP %d %s",
 			call.Method, call.Path, resp.Status, logs.Brief(string(resp.Body), 120))
-	} else {
+
+	case scene != "":
+		// 发消息按 INFO 打，那是 robot 的另一半工作内容。别的调用（查名册、
+		// 问状态）压到 DEBUG，不然刷屏
+		logs.Info("发送", "%s %s ← %s", kind, short(scene),
+			logs.Brief(string(call.Body), 100))
+
+	default:
 		logs.Debug("调用", "%s %s → HTTP %d", call.Method, call.Path, resp.Status)
 	}
 
