@@ -21,7 +21,7 @@ func budget(kind string) (time.Duration, int) {
 	return groupWindow, groupLimit
 }
 
-// credit 一个会话最近那条消息留下的被动回复凭据
+// credit 一条消息留下的被动回复凭据
 type credit struct {
 	kind    string
 	msgID   string
@@ -30,53 +30,81 @@ type credit struct {
 	seq     int
 }
 
-// Credits 各会话的被动回复凭据
+// id 这张凭据在 byID 里的键
+func (c *credit) id() string {
+	if c.msgID != "" {
+		return c.msgID
+	}
+	return c.eventID
+}
+
+// take 取下一个号，取不到返回 0
+func (c *credit) take() int {
+	window, limit := budget(c.kind)
+	if time.Since(c.when) > window || c.seq >= limit {
+		return 0
+	}
+	c.seq++
+	return c.seq
+}
+
+// Credits 各会话的被动回复凭据，以及每张凭据上的 msg_seq
 //
 // 这是 robot 唯一记的消息状态，而且是**可选功能**：默认不碰，后端在信封上写了
 // `passive: "auto"` 才动用。
 //
-// 为什么该由 robot 记而不是后端：凭据是「这个会话最近一条消息」，robot 看得见
-// 全部收发所以账最准；后端未必订了全部事件，自己记会漏。反过来，「回复我手上
-// 这条事件」不需要这张表 —— msg_id 就在事件里，后端原样带回来就行。
+// 为什么该由 robot 记而不是后端：
 //
-// 纯内存，不落盘：凭据群聊 5 分钟就过期，存下来读出来也是废的。
+//   - 凭据是「这个会话最近一条消息」，robot 看得见全部收发所以账最准；后端未必
+//     订了全部事件，自己记会漏。
+//   - msg_seq 更要由一家发。它是**跟着 msg_id 走的**，不是跟着「哪次处理」走的：
+//     后端回它手上那条事件，和推送借同一条凭据，取的是同一串号。两边各数各的，
+//     第三条消息插进来就会发出两个一样的 (msg_id, msg_seq)，QQ 回 40054005 把
+//     后一条去重掉。各自加锁也没用 —— 两个进程，两个计数器，本来就不是一个池。
+//
+// 所以按凭据 id 记，不只按会话：后端可能在回一条已经不是最新的消息（它处理得慢，
+// 群里又来了新的），那条有它自己的一串号。
+//
+// 纯内存，不落盘：凭据群聊 5 分钟就过期，存下来读出来也是废的。robot 自己重启会
+// 把号忘光，那之后第一条回复可能跟重启前的撞一次，下一条新消息就恢复了。
 type Credits struct {
 	mu     sync.Mutex
-	latest map[string]*credit
+	latest map[string]*credit // 会话 → 最近那条
+	byID   map[string]*credit // msg_id / event_id → 同一个对象
 }
 
 // NewCredits 建一张空表
 func NewCredits() *Credits {
-	return &Credits{latest: map[string]*credit{}}
+	return &Credits{latest: map[string]*credit{}, byID: map[string]*credit{}}
 }
 
 // Message 收到一条消息，它的 msg_id 成为这个会话的新凭据
 //
 // kind 是 groups / users，跟接口路径里那一段对齐。
 func (c *Credits) Message(kind, scene, msgID string) {
-	if scene == "" || msgID == "" {
-		return
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.latest[scene] = &credit{kind: kind, msgID: msgID, when: time.Now()}
+	c.remember(&credit{kind: kind, msgID: msgID, when: time.Now()}, scene)
 }
 
 // Event 收到一条通知或请求事件，它的 event_id 同样能当凭据
 //
 // event_id 在载荷最外层的 `id`，不在 `d` 里 —— 这点很容易搞错。
 func (c *Credits) Event(kind, scene, eventID string) {
-	if scene == "" || eventID == "" {
+	c.remember(&credit{kind: kind, eventID: eventID, when: time.Now()}, scene)
+}
+
+// remember 记下一张新凭据，它同时成为这个会话的最新一条
+func (c *Credits) remember(one *credit, scene string) {
+	if scene == "" || one.id() == "" {
 		return
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.latest[scene] = &credit{kind: kind, eventID: eventID, when: time.Now()}
+	c.latest[scene] = one
+	c.byID[one.id()] = one
 }
 
-// Take 取一次凭据，取到就把次数记上
+// Take 取这个会话最新那张凭据的下一个号
 //
 // 过了窗口或者用完了次数就返回空 —— 那时候只能发主动消息，拿一个必然失败的凭据
 // 去发没有意义。
@@ -88,49 +116,35 @@ func (c *Credits) Take(scene string) (msgID, eventID string, seq int) {
 	if last == nil {
 		return "", "", 0
 	}
-
-	window, limit := budget(last.kind)
-	if time.Since(last.when) > window || last.seq >= limit {
+	if seq = last.take(); seq == 0 {
 		return "", "", 0
 	}
-
-	last.seq++
-	return last.msgID, last.eventID, last.seq
+	return last.msgID, last.eventID, seq
 }
 
-// Note 记下后端自己用掉的一个 msg_seq
+// Stamp 取指定那张凭据的下一个号
 //
-// 后端手上有事件的时候会直接回它 —— body 里自带 msg_id，不走 borrow，robot 这边
-// 的计数器也就不动。可那烧掉的是同一张凭据上的号：下次 borrow 又从 1 发，同一个
-// (msg_id, msg_seq) 撞上，QQ 回 40054005 消息被去重，那条就没了。
+// 后端明确写了要用哪条 msg_id 时走这儿 —— msg_id 听后端的，号还是 robot 发，
+// 这样它跟推送借走的号出自同一个池。
 //
-// 所以发消息这条路上的调用，借不借都把后端用掉的号记回来。顺带让 Left 报的剩余
-// 次数对得上 —— 不然它只数 borrow，把后端自己回的那几条全漏了。
+// 没见过这个 id（robot 重启过，或者凭据已经扫掉了）就当场补一张，只记号不放进
+// latest：不知道原消息什么时候来的，放进去会让后面的 borrow 误判窗口。
 //
-// 只认还是当前凭据的那条：别的 msg_id 有它自己的一串号，跟这张表无关。msg_seq
-// 不写的时候 QQ 默认当 1，所以 0 也按 1 记。
-func (c *Credits) Note(scene, msgID, eventID string, seq int) {
-	if scene == "" || (msgID == "" && eventID == "") {
-		return
-	}
-	if seq < 1 {
-		seq = 1
+// 返回 0 表示这条凭据已经过期或者用满了，调用方别再往上盖号。
+func (c *Credits) Stamp(kind, id string) int {
+	if id == "" {
+		return 0
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	last := c.latest[scene]
-	if last == nil {
-		return
+	one := c.byID[id]
+	if one == nil {
+		one = &credit{kind: kind, msgID: id, when: time.Now()}
+		c.byID[id] = one
 	}
-	if !(msgID != "" && msgID == last.msgID) &&
-		!(eventID != "" && eventID == last.eventID) {
-		return
-	}
-	if seq > last.seq {
-		last.seq = seq
-	}
+	return one.take()
 }
 
 // Left 这个会话还能被动回复几次，以及凭据什么时候过期
@@ -155,15 +169,20 @@ func (c *Credits) Left(scene string) (left int, expires time.Time) {
 
 // Sweep 清掉过期的凭据
 //
-// 不清的话，机器人待过的每个会话都会在表里留一条，一直涨到进程重启。
+// 不清的话，机器人待过的每个会话都会在表里留一条，一直涨到进程重启。byID 要一起
+// 清，它比 latest 长 —— 一个会话来一条新消息就往里加一张，旧的不会被顶掉。
 func (c *Credits) Sweep() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	for scene, last := range c.latest {
-		window, _ := budget(last.kind)
-		if time.Since(last.when) > window {
+		if window, _ := budget(last.kind); time.Since(last.when) > window {
 			delete(c.latest, scene)
+		}
+	}
+	for id, one := range c.byID {
+		if window, _ := budget(one.kind); time.Since(one.when) > window {
+			delete(c.byID, id)
 		}
 	}
 }

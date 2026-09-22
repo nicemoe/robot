@@ -213,7 +213,6 @@ func (r *Relay) Dispatch(ctx context.Context, call *wire.Call) *wire.Result {
 		return r.internal(call)
 	}
 
-	r.note(call)
 	body, used := r.borrow(call)
 
 	resp, err := r.client.Do(ctx, call.Method, call.Path, body)
@@ -243,32 +242,18 @@ func (r *Relay) Dispatch(ctx context.Context, call *wire.Call) *wire.Result {
 	return out
 }
 
-// note 把后端自己用掉的 msg_seq 记回凭据表
+// borrow 按需给这次调用补上被动回复凭据和 msg_seq
 //
-// 只看发消息那条路径，只读不改 body。后端不走 borrow 直接回事件的时候，robot
-// 唯一能知道「这张凭据上第几号已经烧了」的机会就在这儿。
-func (r *Relay) note(call *wire.Call) {
-	_, scene := target(call.Path)
-	if scene == "" || len(call.Body) == 0 {
-		return
-	}
-
-	var body struct {
-		MsgID   string `json:"msg_id"`
-		EventID string `json:"event_id"`
-		MsgSeq  int    `json:"msg_seq"`
-	}
-	if json.Unmarshal(call.Body, &body) != nil {
-		return
-	}
-
-	r.credits.Note(scene, body.MsgID, body.EventID, body.MsgSeq)
-}
-
-// borrow 按需给这次调用补上被动回复凭据
+// 只有后端在信封上写了 `passive: "auto"` 才动用，不写就一个字节不改。
 //
-// 只有后端在信封上写了 `passive: "auto"` 才动用。body 里自己写了 msg_id / event_id
-// 的不碰，那是调用方指定了要用哪条。走没走成都在回执的 passive 里说明。
+// 两种用法：
+//
+//   - body 里没写 msg_id：robot 找一条这个会话还没过期的凭据借给它，推送走这条
+//   - body 里写了 msg_id：用哪条听后端的（它手上有事件），但 msg_seq 还是 robot
+//     发 —— 那串号跟着 msg_id 走，推送借同一条凭据时取的是同一个池。两边各数各
+//     的，第三条消息插进来就会撞出两个一样的 (msg_id, msg_seq)
+//
+// 走没走成都在回执的 passive 里说明。
 func (r *Relay) borrow(call *wire.Call) (json.RawMessage, *wire.Passive) {
 	if call.Passive != "auto" {
 		return call.Body, nil
@@ -286,25 +271,32 @@ func (r *Relay) borrow(call *wire.Call) (json.RawMessage, *wire.Passive) {
 	if body == nil {
 		body = map[string]json.RawMessage{}
 	}
-	if _, ok := body["msg_id"]; ok {
-		return call.Body, nil
-	}
-	if _, ok := body["event_id"]; ok {
-		return call.Body, nil
-	}
 
-	msgID, eventID, seq := r.credits.Take(scene)
-	if msgID == "" && eventID == "" {
-		// 没凭据可借，这条只能走主动消息 —— 要额度也要过审
-		logs.Debug("调用", "%s/%s 没有可用凭据，这条走主动消息", kind, scene)
-		return call.Body, &wire.Passive{Used: false}
-	}
+	msgID, eventID := text(body["msg_id"]), text(body["event_id"])
+	var seq int
 
-	if msgID != "" {
-		body["msg_id"], _ = json.Marshal(msgID)
+	if mine := msgID + eventID; mine != "" {
+		if seq = r.credits.Stamp(kind, mine); seq == 0 {
+			// 过期或者五次用满了。msg_id 是后端指定的，不替它拿掉 —— 让 QQ 回
+			// 真实原因，后端自己决定要不要改走主动消息
+			logs.Debug("调用", "%s/%s 的 %s 过期或用满，原样发",
+				kind, short(scene), short(mine))
+			return call.Body, nil
+		}
 	} else {
-		body["event_id"], _ = json.Marshal(eventID)
+		msgID, eventID, seq = r.credits.Take(scene)
+		if seq == 0 {
+			// 没凭据可借，这条只能走主动消息 —— 要额度也要过审
+			logs.Debug("调用", "%s/%s 没有可用凭据，这条走主动消息", kind, short(scene))
+			return call.Body, &wire.Passive{Used: false}
+		}
+		if msgID != "" {
+			body["msg_id"], _ = json.Marshal(msgID)
+		} else {
+			body["event_id"], _ = json.Marshal(eventID)
+		}
 	}
+
 	body["msg_seq"], _ = json.Marshal(seq)
 
 	patched, err := json.Marshal(body)
@@ -312,8 +304,20 @@ func (r *Relay) borrow(call *wire.Call) (json.RawMessage, *wire.Passive) {
 		return call.Body, nil
 	}
 
-	logs.Debug("调用", "%s/%s 借用凭据，第 %d 次", kind, scene, seq)
+	logs.Debug("调用", "%s/%s 用凭据第 %d 号", kind, short(scene), seq)
 	return patched, &wire.Passive{Used: true, Seq: seq, MsgID: msgID, EventID: eventID}
+}
+
+// text 取出一个 JSON 字符串字段的值，不是字符串就当没有
+func text(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var out string
+	if json.Unmarshal(raw, &out) != nil {
+		return ""
+	}
+	return out
 }
 
 // target 从接口路径里认出这是发给哪个会话

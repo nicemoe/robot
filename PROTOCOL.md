@@ -71,7 +71,8 @@ robot 只转发 op 0。hello / heartbeat / identify / resume / reconnect 那些 
 { "type": "call", "echo": "随便什么值",
   "method": "POST",
   "path": "/v2/groups/ABCD.../messages",
-  "body": { "content": "收到", "msg_type": 0, "msg_id": "ROBOT1.0_xxx", "msg_seq": 1 } }
+  "body": { "content": "收到", "msg_type": 0, "msg_id": "ROBOT1.0_xxx" },
+  "passive": "auto" }
 ```
 
 `path` 和 `body` 照[官方文档](https://bot.q.qq.com/wiki/develop/api-v2/)写。robot 补上域名和
@@ -134,12 +135,13 @@ QQ 没有的东西走 `/robot/` 前缀，跟透传部分泾渭分明：
 
 | | 字段 | 作用 | 值从哪来 |
 |---|---|---|---|
-| **被动回复** | `msg_id` + `msg_seq` | 决定这条**免费**，还是烧主动消息额度、走审核 | 事件的 `d.id` |
+| **被动回复** | `msg_id` + `msg_seq` | 决定这条**免费**，还是烧主动消息额度、走审核 | `msg_id` 是事件的 `d.id`；`msg_seq` 由 robot 盖 |
 | **引用显示** | `message_reference` | 界面上那个**引用气泡** | 事件 `d.message_scene.ext` 里的 `msg_idx` |
 
 两者独立：可以被动回复而不显示引用（最常见），也可以主动消息带引用。
 
-**两个值都在事件里，robot 不替你记。** 收到事件时原样留着，发的时候带回去：
+**两个值都在事件里，robot 不替你记。** 收到事件时原样留着，发的时候带回去。
+`msg_seq` 例外，那个让 robot 盖：
 
 ```json
 { "type": "call", "echo": "1", "method": "POST",
@@ -148,13 +150,18 @@ QQ 没有的东西走 `/robot/` 前缀，跟透传部分泾渭分明：
     "content": "收到",
     "msg_type": 0,
     "msg_id": "ROBOT1.0_xxx",
-    "msg_seq": 1,
     "message_reference": { "message_id": "REFIDX_xxx" }
-  } }
+  },
+  "passive": "auto" }
 ```
 
-`msg_seq` 是同一条 `msg_id` 的第几次回复，自己数。它只在**这次处理**的范围内有意义，
-处理完就没用了——不需要全局表，不需要过期淘汰。
+`msg_seq` 是同一条 `msg_id` 的第几次回复。**别自己数，在信封上写 `passive: "auto"`
+让 robot 盖**（见下一节）。
+
+这串号是**跟着 `msg_id` 走的，不是跟着「这次处理」走的**：推送也能借走同一条凭据，
+取的是同一个池。两边各数各的，中间插一条推送就会发出两个一样的 `msg_id` + `msg_seq`，
+QQ 回 `40054005 消息被去重` 把后一条丢掉——而且两个进程两个计数器，各自加锁也堵不住。
+robot 看得见全部收发，是唯一能把一张凭据上的号发全的地方。
 
 平台的规矩（照抄官方，robot 不代管）：
 
@@ -191,7 +198,9 @@ QQ 没有的东西走 `/robot/` 前缀，跟透传部分泾渭分明：
 三条规矩：
 
 - **默认不碰**。不写 `passive` 就一个字节不改，透传承诺不破
-- `body` 里自己写了 `msg_id` / `event_id` 的也不碰 —— 那是你明确指定了用哪条
+- `body` 里自己写了 `msg_id` / `event_id` 的，**凭据听你的，`msg_seq` 还是 robot 盖**
+  —— 你手上有事件，知道该回哪条；号得跟推送共用一个池，不然会撞。凭据过期或者
+  五次用满了就原样发出去，让 QQ 回真实原因，robot 不替你把 `msg_id` 摘掉
 - 只对发消息那两条路径生效（`/v2/groups/{id}/messages`、`/v2/users/{id}/messages`），
   别的接口没有「会话」这回事
 
@@ -228,8 +237,8 @@ QQ 没有的东西走 `/robot/` 前缀，跟透传部分泾渭分明：
 
 消息相关的**任何东西**：没有 id 映射表，没有消息历史。
 
-唯一的例外是被动回复凭据：每个会话一条，群 5 分钟、单聊 60 分钟就过期，而且只在
-后端写了 `passive: "auto"` 时才动用。它也**不落盘** —— 存一个五分钟后必定失效的
+唯一的例外是被动回复凭据和它上面的 `msg_seq`：每个会话一条，群 5 分钟、单聊 60
+分钟就过期，而且只在后端写了 `passive: "auto"` 时才动用。它也**不落盘** —— 存一个五分钟后必定失效的
 东西没有意义，读出来也是废的。
 
 ## 群名册

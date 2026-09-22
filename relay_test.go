@@ -123,26 +123,6 @@ func TestBorrowReportsWhenNothingToBorrow(t *testing.T) {
 	}
 }
 
-func TestBorrowRespectsExplicitMsgID(t *testing.T) {
-	// body 里自己写了 msg_id，那是调用方明确要用哪条凭据，不能覆盖
-	r := relay()
-	r.credits.Message("groups", "G", "M1")
-
-	body, used := r.borrow(
-		call("/v2/groups/G/messages", `{"content":"hi","msg_id":"自己的"}`, "auto"))
-
-	if got := field(t, body, "msg_id"); got != `"自己的"` {
-		t.Errorf("覆盖了调用方指定的凭据: %s", got)
-	}
-	if used != nil {
-		t.Errorf("没借却报了 %+v", used)
-	}
-	// 而且不该白白消耗掉一次额度
-	if left, _ := r.credits.Left("G"); left != 5 {
-		t.Errorf("没借却扣了额度，还剩 %d", left)
-	}
-}
-
 func TestBorrowSkipsNonMessagePaths(t *testing.T) {
 	// 查群信息之类的接口没有凭据这回事，开了 auto 也不该动
 	r := relay()
@@ -203,95 +183,153 @@ func TestBorrowSeqKeepsIncreasing(t *testing.T) {
 	}
 }
 
-// TestNoteKeepsBorrowOffUsedSeq 后端自己回过一条，借的时候不能再发同一个号
+// TestBorrowNumbersExplicitCredential 后端指定了凭据，号还是 robot 盖
 //
-// 现场是这样丢的一张图：群里有人发「特写」，机器人先回一句「正在生成中」（带
-// msg_id，msg_seq=1），四十几秒后后台出完图，走 borrow 发第二条。这四十几秒里
-// 群里没人再说话，borrow 借到的还是那条「特写」—— 同一个 msg_id，seq 又从 1
-// 发，QQ 回 40054005 消息被去重，图就没了。
-func TestNoteKeepsBorrowOffUsedSeq(t *testing.T) {
+// msg_id 听后端的（事件在它手上），msg_seq 不能也让它自己数：那串号跟着 msg_id
+// 走，推送借同一条凭据时取的是同一个池。
+func TestBorrowNumbersExplicitCredential(t *testing.T) {
 	r := relay()
 	r.credits.Message("groups", "G", "M1")
 
-	// 后端手上有事件，直接回，不走 borrow
-	r.note(call("/v2/groups/G/messages", `{"content":"正在生成中","msg_id":"M1","msg_seq":1}`, ""))
+	body, used := r.borrow(
+		call("/v2/groups/G/messages", `{"content":"hi","msg_id":"M1"}`, "auto"))
 
-	body, used := r.borrow(call("/v2/groups/G/messages", `{"content":"图"}`, "auto"))
-	if seq := field(t, body, "msg_seq"); seq == "1" {
-		t.Fatalf("借到了后端已经用掉的 msg_seq=1，QQ 会当重复消息丢掉")
-	} else if seq != "2" {
-		t.Errorf("msg_seq = %s，想要 2", seq)
+	if got := field(t, body, "msg_id"); got != `"M1"` {
+		t.Errorf("覆盖了调用方指定的凭据: %s", got)
 	}
-	if !used.Used || used.MsgID != "M1" {
+	if got := field(t, body, "msg_seq"); got != "1" {
+		t.Errorf("msg_seq = %s，想要 1", got)
+	}
+	if used == nil || !used.Used || used.Seq != 1 {
 		t.Errorf("回执不对: %+v", used)
 	}
+	if left, _ := r.credits.Left("G"); left != 4 {
+		t.Errorf("回了一次该剩 4，报了 %d", left)
+	}
 }
 
-// TestNoteCountsAgainstBudget 后端自己回的那几条也要占额度
+// TestSeqSurvivesAPushInTheMiddle 推送插在两条回复中间，号不能撞
 //
-// 群聊一张凭据只能回 5 次。不记的话 Left 只数 borrow，会报得比实际多。
-func TestNoteCountsAgainstBudget(t *testing.T) {
+// 现场是这样丢的一张图：群里发「特写」，机器人先回「正在生成中」，四十几秒后
+// 后台出完图再发一条。中间任何一条推送借走这个群的凭据，两边各数各的就会撞出
+// 一样的 (msg_id, msg_seq)，QQ 回 40054005 把后一条去重掉。
+func TestSeqSurvivesAPushInTheMiddle(t *testing.T) {
 	r := relay()
 	r.credits.Message("groups", "G", "M1")
 
-	if left, _ := r.credits.Left("G"); left != 5 {
-		t.Fatalf("刚来的消息该剩 5 次，报了 %d", left)
+	reply := func(text string) string {
+		body, _ := r.borrow(call("/v2/groups/G/messages",
+			`{"content":"`+text+`","msg_id":"M1"}`, "auto"))
+		return field(t, body, "msg_seq")
+	}
+	push := func() string {
+		body, _ := r.borrow(call("/v2/groups/G/messages", `{"content":"奇遇"}`, "auto"))
+		return field(t, body, "msg_seq")
 	}
 
-	r.note(call("/v2/groups/G/messages", `{"msg_id":"M1","msg_seq":3}`, ""))
-	if left, _ := r.credits.Left("G"); left != 2 {
-		t.Errorf("用到第 3 号了该剩 2 次，报了 %d", left)
+	seen := map[string]string{}
+	for _, one := range []struct{ who, seq string }{
+		{"回复：正在生成中", reply("正在生成中")},
+		{"推送：奇遇", push()},
+		{"回复：图", reply("图")},
+		{"推送：开服", push()},
+	} {
+		if before, dup := seen[one.seq]; dup {
+			t.Fatalf("msg_seq %s 撞了：%s 和 %s", one.seq, before, one.who)
+		}
+		seen[one.seq] = one.who
+		t.Logf("msg_seq=%s  %s", one.seq, one.who)
 	}
 }
 
-// TestNoteDefaultsSeqToOne msg_seq 不写的时候 QQ 默认当 1，记账也得当 1
-func TestNoteDefaultsSeqToOne(t *testing.T) {
+// TestStampCountsAgainstBudget 后端自己回的那几条也占 5 次的额度
+func TestStampCountsAgainstBudget(t *testing.T) {
 	r := relay()
 	r.credits.Message("groups", "G", "M1")
-	r.note(call("/v2/groups/G/messages", `{"content":"hi","msg_id":"M1"}`, ""))
 
-	body, _ := r.borrow(call("/v2/groups/G/messages", `{"content":"x"}`, "auto"))
-	if seq := field(t, body, "msg_seq"); seq != "2" {
-		t.Errorf("msg_seq = %s，想要 2", seq)
+	for i := 1; i <= 5; i++ {
+		body, _ := r.borrow(call("/v2/groups/G/messages", `{"msg_id":"M1"}`, "auto"))
+		if got := field(t, body, "msg_seq"); got == "" {
+			t.Fatalf("第 %d 次没盖上号", i)
+		}
+	}
+
+	// 第 6 次超了上限，不该再盖号，也不该覆盖后端指定的凭据
+	body, used := r.borrow(call("/v2/groups/G/messages", `{"msg_id":"M1"}`, "auto"))
+	if got := field(t, body, "msg_seq"); got != "" {
+		t.Errorf("用满了还盖号: %s", got)
+	}
+	if used != nil {
+		t.Errorf("用满了不该报借成功: %+v", used)
+	}
+	if left, _ := r.credits.Left("G"); left != 0 {
+		t.Errorf("该剩 0 次，报了 %d", left)
 	}
 }
 
-// TestNoteIgnoresOtherCredential 回的是别的 msg_id，跟这张凭据无关
+// TestStampKeepsOtherCredentialSeparate 回一条已经不是最新的消息，用它自己那串号
 //
-// 后端可能在回一条更早的消息（那条的号它自己数）。那串号跟当前凭据不是一回事，
-// 记到当前凭据上会白白吃掉额度。
-func TestNoteIgnoresOtherCredential(t *testing.T) {
+// 后端处理得慢，群里又来了新消息。这时候 latest 已经换人了，但后端回的还是旧
+// 那条 —— 两条凭据各有各的号，不能混。
+func TestStampKeepsOtherCredentialSeparate(t *testing.T) {
 	r := relay()
+	r.credits.Message("groups", "G", "M1")
+
+	body, _ := r.borrow(call("/v2/groups/G/messages", `{"msg_id":"M1"}`, "auto"))
+	if got := field(t, body, "msg_seq"); got != "1" {
+		t.Fatalf("M1 第一次该是 1，给了 %s", got)
+	}
+
+	// 群里来了新消息
 	r.credits.Message("groups", "G", "M2")
-	r.note(call("/v2/groups/G/messages", `{"msg_id":"M1","msg_seq":4}`, ""))
 
-	body, _ := r.borrow(call("/v2/groups/G/messages", `{"content":"x"}`, "auto"))
-	if seq := field(t, body, "msg_seq"); seq != "1" {
-		t.Errorf("msg_seq = %s，想要 1（M1 的号不该记到 M2 头上）", seq)
+	// 后端还在回 M1，该接着 M1 的号数
+	body, _ = r.borrow(call("/v2/groups/G/messages", `{"msg_id":"M1"}`, "auto"))
+	if got := field(t, body, "msg_seq"); got != "2" {
+		t.Errorf("M1 第二次该是 2，给了 %s", got)
+	}
+
+	// 推送借的是 M2，它自己从 1 开始
+	body, _ = r.borrow(call("/v2/groups/G/messages", `{"content":"x"}`, "auto"))
+	if got := field(t, body, "msg_id"); got != `"M2"` {
+		t.Errorf("该借最新的 M2，借到 %s", got)
+	}
+	if got := field(t, body, "msg_seq"); got != "1" {
+		t.Errorf("M2 第一次该是 1，给了 %s", got)
 	}
 }
 
-// TestNoteSkipsNonMessagePaths 别的接口没有会话，更没有 msg_seq
-func TestNoteSkipsNonMessagePaths(t *testing.T) {
+// TestStampAdoptsUnknownCredential 没见过的 msg_id 也得给个号
+//
+// robot 重启过，后端手上还攥着重启前的事件。认不出来就不盖号，QQ 默认当 1，
+// 后端要是已经回过一次就又撞了。当场补一张，至少这之后的号是连的。
+func TestStampAdoptsUnknownCredential(t *testing.T) {
 	r := relay()
-	r.credits.Message("groups", "G", "M1")
-	r.note(call("/v2/groups/G/info", `{"msg_id":"M1","msg_seq":4}`, ""))
 
-	if left, _ := r.credits.Left("G"); left != 5 {
-		t.Errorf("查群信息不该吃额度，剩 %d", left)
+	seen := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		body, _ := r.borrow(call("/v2/groups/G/messages", `{"msg_id":"重启前的"}`, "auto"))
+		seq := field(t, body, "msg_seq")
+		if seq == "" || seen[seq] {
+			t.Fatalf("第 %d 次的号不对: %q", i+1, seq)
+		}
+		seen[seq] = true
 	}
 }
 
-// TestNoteSurvivesJunkBody body 不是 JSON、或者根本没 body，不能炸
-func TestNoteSurvivesJunkBody(t *testing.T) {
+// TestBorrowSkipsWhenNotAuto 不写 passive 就一个字节不改，透传承诺不破
+func TestBorrowSkipsWhenNotAuto(t *testing.T) {
 	r := relay()
 	r.credits.Message("groups", "G", "M1")
 
-	r.note(call("/v2/groups/G/messages", "", ""))
-	r.note(call("/v2/groups/G/messages", `不是 JSON`, ""))
-	r.note(call("/v2/groups/G/messages", `{"content":"没带凭据"}`, ""))
-
+	body, used := r.borrow(call("/v2/groups/G/messages", `{"msg_id":"M1"}`, ""))
+	if field(t, body, "msg_seq") != "" {
+		t.Errorf("没写 passive 却动了 body")
+	}
+	if used != nil {
+		t.Errorf("没写 passive 却报了 %+v", used)
+	}
 	if left, _ := r.credits.Left("G"); left != 5 {
-		t.Errorf("这些都不该动账，剩 %d", left)
+		t.Errorf("没写 passive 却扣了额度，剩 %d", left)
 	}
 }
