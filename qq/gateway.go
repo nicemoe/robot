@@ -183,7 +183,6 @@ func (g *Gateway) once(ctx context.Context) error {
 		return err
 	}
 
-	// 服务端没给间隔就按 30 秒兜底
 	interval := time.Duration(greeting.HeartbeatInterval) * time.Millisecond
 	if interval <= 0 {
 		interval = 30 * time.Second
@@ -222,6 +221,9 @@ func (g *Gateway) handshake(ctx context.Context) error {
 // pump 读循环，读到连接出错为止
 //
 // 每读到一帧就把读超时往后推两个心跳间隔。
+//
+// 每帧和每次心跳 ACK 都打一行 DEBUG：排查「连着却收不到事件」时，那两行是唯一
+// 能证明连接还活着、以及看清 QQ 到底发了什么的东西。
 func (g *Gateway) pump(conn *websocket.Conn, interval time.Duration) error {
 	idle := 2 * interval
 
@@ -235,7 +237,6 @@ func (g *Gateway) pump(conn *websocket.Conn, interval time.Duration) error {
 			return err
 		}
 
-		// 排查「连着却收不到事件」时，这一行是唯一能看清 QQ 到底发了什么的地方
 		logs.Debug("网关", "收到 op=%d t=%q s=%d id=%q", frame.OP, frame.Type, frame.Seq, frame.ID)
 
 		switch frame.OP {
@@ -251,16 +252,13 @@ func (g *Gateway) pump(conn *websocket.Conn, interval time.Duration) error {
 			}
 
 		case opHeartbeatACK:
-			// 平时没什么好说的，但排查「连着却收不到事件」时这一行是唯一能证明
-			// 连接还活着的证据
 			logs.Debug("网关", "心跳 ACK，seq=%d", g.seq.Load())
 
 		case opReconnect:
 			return errReconnect
 
 		case opInvalidSession:
-			// 手上有 session 就说明刚才发的是 Resume。续连被拒很正常 —— 会话过期了，
-			// 下一轮重新鉴权就好，不值得惊动人
+			// 手上有 session 就说明刚才发的是 Resume
 			resuming := g.session != ""
 			g.session = ""
 			g.seq.Store(0)
@@ -268,7 +266,6 @@ func (g *Gateway) pump(conn *websocket.Conn, interval time.Duration) error {
 				return fmt.Errorf("resume rejected, will re-identify")
 			}
 
-			// Identify 被拒是另一回事：整条连接建不起来，而且最常见的原因很隐蔽
 			logs.Error("网关", "鉴权被拒(op 9)，当前 intents=0x%X。"+
 				"最常见的原因是订了没获批的 intent —— 群成员进出(1<<24)、全量群消息"+
 				"都要平台单独审批。没批就订的后果是**整条连接建不起来**，"+

@@ -195,6 +195,6 @@ func traceOf(body json.RawMessage) string {
 	var out struct {
 		TraceID string `json:"trace_id"`
 	}
-	json.Unmarshal(body, &out)
+	_ = json.Unmarshal(body, &out)
 	return out.TraceID
 }

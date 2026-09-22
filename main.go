@@ -106,26 +106,27 @@ func run(cfg *config.Config) error {
 		Concurrency: cfg.Backend.Concurrency,
 	}, relay.Dispatch)
 
-	// ready 里装的是「机器人是谁」，后端要靠它认出 @ 自己的消息
 	ready := func() {
 		name, id := relay.gateway.Self()
-		relay.down.Send(wire.Ready(map[string]any{
+		if err := relay.down.Send(wire.Ready(map[string]any{
 			"bot": cfg.AppID, "name": name, "gateway_id": id,
 			"openid": self.OpenID(), "version": version,
-		}))
+		})); err != nil {
+			logs.Error("启动", "ready 帧发不出去: %v", err)
+		}
 	}
 
-	// 网关通断告诉后端一声
 	relay.gateway = qq.NewGateway(client, sub.Intents, relay.Handle,
 		func(up bool, reason string) {
 			if up {
 				ready()
 				return
 			}
-			relay.down.Send(wire.GatewayState(false, reason))
+			if err := relay.down.Send(wire.GatewayState(false, reason)); err != nil {
+				logs.Error("网关", "通断状态发不出去: %v", err)
+			}
 		})
 
-	// 后端连上来时补一帧 ready
 	relay.down.Greet(func() {
 		if relay.gateway.Up() {
 			ready()
@@ -142,6 +143,8 @@ func run(cfg *config.Config) error {
 	go sweep(ctx, relay.credits, time.Minute)
 
 	err = relay.gateway.Run(ctx, delay)
-	roster.Flush()
+	if err := roster.Flush(); err != nil {
+		logs.Error("名册", "落盘失败: %v", err)
+	}
 	return err
 }

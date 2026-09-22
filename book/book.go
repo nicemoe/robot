@@ -26,9 +26,6 @@ type Group struct {
 	NamedAt  int64  `json:"named_at,omitempty"`
 }
 
-// 群名会改，隔这么久回查一次
-const nameTTL = 24 * 60 * 60
-
 // Book 群名册
 type Book struct {
 	path string
@@ -62,8 +59,8 @@ func Open(path string) (*Book, error) {
 
 // Touch 这个群有动静，不在名册里就加进去
 //
-// 返回要不要去查一次群信息：新群要查，名字过了 TTL 也要 —— 消息载荷里没有群名，
-// 群改了名只能靠回查跟上。
+// 返回要不要去查一次群信息：新群要查，名字超过 24 小时没更新也要 —— 消息载荷里
+// 没有群名，群改了名只能靠回查跟上。
 func (b *Book) Touch(openid string) bool {
 	if openid == "" {
 		return false
@@ -82,7 +79,7 @@ func (b *Book) Touch(openid string) bool {
 
 	one.ActiveAt = now
 	b.dirty = true
-	return now-one.NamedAt > nameTTL
+	return now-one.NamedAt > 24*60*60
 }
 
 // Describe 补上群名和人数，查过一次接口就记着
@@ -152,7 +149,6 @@ func (b *Book) Flush() error {
 	b.mu.Unlock()
 
 	if err := b.save(list); err != nil {
-		// 没落成就标回脏的，下一轮重试
 		b.mu.Lock()
 		b.dirty = true
 		b.mu.Unlock()

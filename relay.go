@@ -126,9 +126,7 @@ func (r *Relay) observe(frame *qq.Payload) {
 		return
 	}
 
-	// 记下被动回复凭据。消息给 msg_id，其余事件给最外层的 event_id
-	//
-	// 单聊没有 group_openid，会话标识是发送者的 openid —— 跟发消息时的
+	// 单聊没有 group_openid，会话标识是发送者的 openid —— 跟发消息时
 	// /v2/users/{openid}/messages 那一段对齐，取用时才对得上
 	kind, scene := "groups", body.GroupOpenID
 	if scene == "" {
@@ -208,6 +206,9 @@ func (r *Relay) learn(group string) {
 // Dispatch 处理后端的一次调用
 //
 // `/robot/` 开头的 robot 自己答，其余一律原样打到开放接口。
+//
+// 发消息按 INFO 打，那是 robot 的另一半工作内容；别的调用（查名册、问状态）压到
+// DEBUG，不然刷屏。
 func (r *Relay) Dispatch(ctx context.Context, call *wire.Call) *wire.Result {
 	if strings.HasPrefix(call.Path, "/robot/") {
 		return r.internal(call)
@@ -227,8 +228,6 @@ func (r *Relay) Dispatch(ctx context.Context, call *wire.Call) *wire.Result {
 			call.Method, call.Path, resp.Status, logs.Brief(string(resp.Body), 120))
 
 	case scene != "":
-		// 发消息按 INFO 打，那是 robot 的另一半工作内容。别的调用（查名册、
-		// 问状态）压到 DEBUG，不然刷屏
 		logs.Info("发送", "%s %s ← %s", kind, short(scene),
 			logs.Brief(string(call.Body), 100))
 
@@ -281,10 +280,8 @@ func (r *Relay) borrow(call *wire.Call) (json.RawMessage, *wire.Passive) {
 		mine = eventID
 	}
 
-	// 一：后端指定的那条还能用吗
 	seq := r.credits.Stamp(mine)
 
-	// 二：不能用就换最新的
 	if seq == 0 {
 		if mine != "" {
 			logs.Debug("调用", "%s/%s 的 %s 过期或用满，换一条",
@@ -293,10 +290,8 @@ func (r *Relay) borrow(call *wire.Call) (json.RawMessage, *wire.Passive) {
 		msgID, eventID, seq = r.credits.Take(scene)
 	}
 
-	// 三：都没有，摘掉凭据走主动消息
 	if seq == 0 {
 		if mine == "" {
-			// 后端本来就没带，body 一个字节都不用动
 			logs.Debug("调用", "%s/%s 没有可用凭据，这条走主动消息", kind, short(scene))
 			return call.Body, &wire.Passive{Used: false}
 		}
@@ -308,7 +303,7 @@ func (r *Relay) borrow(call *wire.Call) (json.RawMessage, *wire.Passive) {
 		return remarshal(body, call.Body), &wire.Passive{Used: false}
 	}
 
-	// 盖上凭据和号。可能是换过的，旧那条得清掉
+	// 可能是换过的凭据，旧那条得先清掉
 	delete(body, "msg_id")
 	delete(body, "event_id")
 	if msgID != "" {
@@ -371,13 +366,10 @@ func (r *Relay) internal(call *wire.Call) *wire.Result {
 		return reply(call.Echo, map[string]any{"groups": r.book.List()})
 
 	case "/robot/passive":
-		// 这个会话还能免费回几次。只看不动，用掉一次是发消息时的事
-		//
-		// 做推送的可以先问一句：还有额度就蹭，没有就自己决定要不要烧主动消息配额。
 		var in struct {
 			Scene string `json:"scene"`
 		}
-		json.Unmarshal(call.Body, &in)
+		_ = json.Unmarshal(call.Body, &in)
 		if in.Scene == "" {
 			return wire.Failed(call.Echo, "要给 scene：群 openid 或者单聊对方的 openid")
 		}

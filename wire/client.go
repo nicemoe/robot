@@ -176,7 +176,6 @@ func (c *Client) detach() {
 func (c *Client) serve(ctx context.Context, call *Call) {
 	result := c.handle(ctx, call)
 	if result == nil || len(call.Echo) == 0 {
-		// 没给 echo 就是不要回执，那种单向调用不用占一趟往返
 		return
 	}
 

@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"robot/logs"
 )
 
 // Identity 机器人自己在群里的 openid
@@ -67,7 +69,9 @@ func (i *Identity) Learn(openid string) bool {
 	i.openid = openid
 	i.mu.Unlock()
 
-	i.save(openid)
+	if err := i.save(openid); err != nil {
+		logs.Error("身份", "openid 落盘失败: %v", err)
+	}
 	return true
 }
 

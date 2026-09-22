@@ -139,3 +139,45 @@ func TestSweepRespectsPrivateWindow(t *testing.T) {
 		t.Error("单聊凭据按群聊窗口被清掉了")
 	}
 }
+
+func TestSweepAlsoDropsByID(t *testing.T) {
+	// byID 比 latest 长：一个会话每来一条新消息就往里加一张，旧的不会被顶掉。
+	// 只扫 latest 的话，每条消息留一份凭据，长跑就是内存泄漏
+	credits := NewCredits()
+	for _, id := range []string{"M1", "M2", "M3"} {
+		credits.Message("groups", "G", id)
+	}
+
+	if len(credits.byID) != 3 {
+		t.Fatalf("三条消息该留三张凭据，留了 %d", len(credits.byID))
+	}
+	if len(credits.latest) != 1 {
+		t.Fatalf("一个会话只留最新那张，留了 %d", len(credits.latest))
+	}
+
+	for _, id := range []string{"M1", "M2"} {
+		credits.byID[id].when = time.Now().Add(-groupWindow - time.Second)
+	}
+	credits.Sweep()
+
+	if len(credits.byID) != 1 {
+		t.Errorf("过期的两张没清掉，byID 还剩 %d", len(credits.byID))
+	}
+	if _, ok := credits.byID["M3"]; !ok {
+		t.Error("没过期的那张被误清了")
+	}
+}
+
+func TestSweepKeepsBackendReplyableCredential(t *testing.T) {
+	// 群里来了新消息，旧那条就不是 latest 了 —— 但后端可能还在回它
+	// （处理得慢），窗口没过就不能扫掉
+	credits := NewCredits()
+	credits.Message("groups", "G", "后端手上那条")
+	credits.Message("groups", "G", "群里的新消息")
+
+	credits.Sweep()
+
+	if credits.Stamp("后端手上那条") == 0 {
+		t.Error("旧凭据被扫掉了，后端回它就只能走主动消息")
+	}
+}
