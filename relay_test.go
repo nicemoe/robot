@@ -202,3 +202,96 @@ func TestBorrowSeqKeepsIncreasing(t *testing.T) {
 		seen[seq] = true
 	}
 }
+
+// TestNoteKeepsBorrowOffUsedSeq 后端自己回过一条，借的时候不能再发同一个号
+//
+// 现场是这样丢的一张图：群里有人发「特写」，机器人先回一句「正在生成中」（带
+// msg_id，msg_seq=1），四十几秒后后台出完图，走 borrow 发第二条。这四十几秒里
+// 群里没人再说话，borrow 借到的还是那条「特写」—— 同一个 msg_id，seq 又从 1
+// 发，QQ 回 40054005 消息被去重，图就没了。
+func TestNoteKeepsBorrowOffUsedSeq(t *testing.T) {
+	r := relay()
+	r.credits.Message("groups", "G", "M1")
+
+	// 后端手上有事件，直接回，不走 borrow
+	r.note(call("/v2/groups/G/messages", `{"content":"正在生成中","msg_id":"M1","msg_seq":1}`, ""))
+
+	body, used := r.borrow(call("/v2/groups/G/messages", `{"content":"图"}`, "auto"))
+	if seq := field(t, body, "msg_seq"); seq == "1" {
+		t.Fatalf("借到了后端已经用掉的 msg_seq=1，QQ 会当重复消息丢掉")
+	} else if seq != "2" {
+		t.Errorf("msg_seq = %s，想要 2", seq)
+	}
+	if !used.Used || used.MsgID != "M1" {
+		t.Errorf("回执不对: %+v", used)
+	}
+}
+
+// TestNoteCountsAgainstBudget 后端自己回的那几条也要占额度
+//
+// 群聊一张凭据只能回 5 次。不记的话 Left 只数 borrow，会报得比实际多。
+func TestNoteCountsAgainstBudget(t *testing.T) {
+	r := relay()
+	r.credits.Message("groups", "G", "M1")
+
+	if left, _ := r.credits.Left("G"); left != 5 {
+		t.Fatalf("刚来的消息该剩 5 次，报了 %d", left)
+	}
+
+	r.note(call("/v2/groups/G/messages", `{"msg_id":"M1","msg_seq":3}`, ""))
+	if left, _ := r.credits.Left("G"); left != 2 {
+		t.Errorf("用到第 3 号了该剩 2 次，报了 %d", left)
+	}
+}
+
+// TestNoteDefaultsSeqToOne msg_seq 不写的时候 QQ 默认当 1，记账也得当 1
+func TestNoteDefaultsSeqToOne(t *testing.T) {
+	r := relay()
+	r.credits.Message("groups", "G", "M1")
+	r.note(call("/v2/groups/G/messages", `{"content":"hi","msg_id":"M1"}`, ""))
+
+	body, _ := r.borrow(call("/v2/groups/G/messages", `{"content":"x"}`, "auto"))
+	if seq := field(t, body, "msg_seq"); seq != "2" {
+		t.Errorf("msg_seq = %s，想要 2", seq)
+	}
+}
+
+// TestNoteIgnoresOtherCredential 回的是别的 msg_id，跟这张凭据无关
+//
+// 后端可能在回一条更早的消息（那条的号它自己数）。那串号跟当前凭据不是一回事，
+// 记到当前凭据上会白白吃掉额度。
+func TestNoteIgnoresOtherCredential(t *testing.T) {
+	r := relay()
+	r.credits.Message("groups", "G", "M2")
+	r.note(call("/v2/groups/G/messages", `{"msg_id":"M1","msg_seq":4}`, ""))
+
+	body, _ := r.borrow(call("/v2/groups/G/messages", `{"content":"x"}`, "auto"))
+	if seq := field(t, body, "msg_seq"); seq != "1" {
+		t.Errorf("msg_seq = %s，想要 1（M1 的号不该记到 M2 头上）", seq)
+	}
+}
+
+// TestNoteSkipsNonMessagePaths 别的接口没有会话，更没有 msg_seq
+func TestNoteSkipsNonMessagePaths(t *testing.T) {
+	r := relay()
+	r.credits.Message("groups", "G", "M1")
+	r.note(call("/v2/groups/G/info", `{"msg_id":"M1","msg_seq":4}`, ""))
+
+	if left, _ := r.credits.Left("G"); left != 5 {
+		t.Errorf("查群信息不该吃额度，剩 %d", left)
+	}
+}
+
+// TestNoteSurvivesJunkBody body 不是 JSON、或者根本没 body，不能炸
+func TestNoteSurvivesJunkBody(t *testing.T) {
+	r := relay()
+	r.credits.Message("groups", "G", "M1")
+
+	r.note(call("/v2/groups/G/messages", "", ""))
+	r.note(call("/v2/groups/G/messages", `不是 JSON`, ""))
+	r.note(call("/v2/groups/G/messages", `{"content":"没带凭据"}`, ""))
+
+	if left, _ := r.credits.Left("G"); left != 5 {
+		t.Errorf("这些都不该动账，剩 %d", left)
+	}
+}

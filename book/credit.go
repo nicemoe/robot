@@ -98,6 +98,41 @@ func (c *Credits) Take(scene string) (msgID, eventID string, seq int) {
 	return last.msgID, last.eventID, last.seq
 }
 
+// Note 记下后端自己用掉的一个 msg_seq
+//
+// 后端手上有事件的时候会直接回它 —— body 里自带 msg_id，不走 borrow，robot 这边
+// 的计数器也就不动。可那烧掉的是同一张凭据上的号：下次 borrow 又从 1 发，同一个
+// (msg_id, msg_seq) 撞上，QQ 回 40054005 消息被去重，那条就没了。
+//
+// 所以发消息这条路上的调用，借不借都把后端用掉的号记回来。顺带让 Left 报的剩余
+// 次数对得上 —— 不然它只数 borrow，把后端自己回的那几条全漏了。
+//
+// 只认还是当前凭据的那条：别的 msg_id 有它自己的一串号，跟这张表无关。msg_seq
+// 不写的时候 QQ 默认当 1，所以 0 也按 1 记。
+func (c *Credits) Note(scene, msgID, eventID string, seq int) {
+	if scene == "" || (msgID == "" && eventID == "") {
+		return
+	}
+	if seq < 1 {
+		seq = 1
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	last := c.latest[scene]
+	if last == nil {
+		return
+	}
+	if !(msgID != "" && msgID == last.msgID) &&
+		!(eventID != "" && eventID == last.eventID) {
+		return
+	}
+	if seq > last.seq {
+		last.seq = seq
+	}
+}
+
 // Left 这个会话还能被动回复几次，以及凭据什么时候过期
 //
 // 只看不动，给 /robot/passive 用。剩 0 次表示下一条只能走主动消息。

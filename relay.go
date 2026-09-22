@@ -213,6 +213,7 @@ func (r *Relay) Dispatch(ctx context.Context, call *wire.Call) *wire.Result {
 		return r.internal(call)
 	}
 
+	r.note(call)
 	body, used := r.borrow(call)
 
 	resp, err := r.client.Do(ctx, call.Method, call.Path, body)
@@ -240,6 +241,28 @@ func (r *Relay) Dispatch(ctx context.Context, call *wire.Call) *wire.Result {
 	out := wire.OK(call.Echo, resp)
 	out.Passive = used
 	return out
+}
+
+// note 把后端自己用掉的 msg_seq 记回凭据表
+//
+// 只看发消息那条路径，只读不改 body。后端不走 borrow 直接回事件的时候，robot
+// 唯一能知道「这张凭据上第几号已经烧了」的机会就在这儿。
+func (r *Relay) note(call *wire.Call) {
+	_, scene := target(call.Path)
+	if scene == "" || len(call.Body) == 0 {
+		return
+	}
+
+	var body struct {
+		MsgID   string `json:"msg_id"`
+		EventID string `json:"event_id"`
+		MsgSeq  int    `json:"msg_seq"`
+	}
+	if json.Unmarshal(call.Body, &body) != nil {
+		return
+	}
+
+	r.credits.Note(scene, body.MsgID, body.EventID, body.MsgSeq)
 }
 
 // borrow 按需给这次调用补上被动回复凭据
