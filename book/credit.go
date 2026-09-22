@@ -124,14 +124,14 @@ func (c *Credits) Take(scene string) (msgID, eventID string, seq int) {
 
 // Stamp 取指定那张凭据的下一个号
 //
-// 后端明确写了要用哪条 msg_id 时走这儿 —— msg_id 听后端的，号还是 robot 发，
+// 后端明确写了要用哪条 msg_id 时走这儿 —— 用哪条听后端的，号还是 robot 发，
 // 这样它跟推送借走的号出自同一个池。
 //
-// 没见过这个 id（robot 重启过，或者凭据已经扫掉了）就当场补一张，只记号不放进
-// latest：不知道原消息什么时候来的，放进去会让后面的 borrow 误判窗口。
-//
-// 返回 0 表示这条凭据已经过期或者用满了，调用方别再往上盖号。
-func (c *Credits) Stamp(kind, id string) int {
+// 返回 0 表示这条用不了：过期了、五次用满了，或者 robot 压根没见过它。没见过
+// 不猜——observe 不挑事件类型，凡是带会话标识的都记下了，后端手上能有的凭据
+// robot 都有。真认不出来只可能是 robot 自己重启过，那时候赌它还活着不如让调用
+// 方退一步：换一条新的，或者走主动消息。攥着一张死凭据发过去只会换回 40054xxx。
+func (c *Credits) Stamp(id string) int {
 	if id == "" {
 		return 0
 	}
@@ -141,8 +141,7 @@ func (c *Credits) Stamp(kind, id string) int {
 
 	one := c.byID[id]
 	if one == nil {
-		one = &credit{kind: kind, msgID: id, when: time.Now()}
-		c.byID[id] = one
+		return 0
 	}
 	return one.take()
 }

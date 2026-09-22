@@ -242,31 +242,6 @@ func TestSeqSurvivesAPushInTheMiddle(t *testing.T) {
 	}
 }
 
-// TestStampCountsAgainstBudget 后端自己回的那几条也占 5 次的额度
-func TestStampCountsAgainstBudget(t *testing.T) {
-	r := relay()
-	r.credits.Message("groups", "G", "M1")
-
-	for i := 1; i <= 5; i++ {
-		body, _ := r.borrow(call("/v2/groups/G/messages", `{"msg_id":"M1"}`, "auto"))
-		if got := field(t, body, "msg_seq"); got == "" {
-			t.Fatalf("第 %d 次没盖上号", i)
-		}
-	}
-
-	// 第 6 次超了上限，不该再盖号，也不该覆盖后端指定的凭据
-	body, used := r.borrow(call("/v2/groups/G/messages", `{"msg_id":"M1"}`, "auto"))
-	if got := field(t, body, "msg_seq"); got != "" {
-		t.Errorf("用满了还盖号: %s", got)
-	}
-	if used != nil {
-		t.Errorf("用满了不该报借成功: %+v", used)
-	}
-	if left, _ := r.credits.Left("G"); left != 0 {
-		t.Errorf("该剩 0 次，报了 %d", left)
-	}
-}
-
 // TestStampKeepsOtherCredentialSeparate 回一条已经不是最新的消息，用它自己那串号
 //
 // 后端处理得慢，群里又来了新消息。这时候 latest 已经换人了，但后端回的还是旧
@@ -302,20 +277,6 @@ func TestStampKeepsOtherCredentialSeparate(t *testing.T) {
 // TestStampAdoptsUnknownCredential 没见过的 msg_id 也得给个号
 //
 // robot 重启过，后端手上还攥着重启前的事件。认不出来就不盖号，QQ 默认当 1，
-// 后端要是已经回过一次就又撞了。当场补一张，至少这之后的号是连的。
-func TestStampAdoptsUnknownCredential(t *testing.T) {
-	r := relay()
-
-	seen := map[string]bool{}
-	for i := 0; i < 3; i++ {
-		body, _ := r.borrow(call("/v2/groups/G/messages", `{"msg_id":"重启前的"}`, "auto"))
-		seq := field(t, body, "msg_seq")
-		if seq == "" || seen[seq] {
-			t.Fatalf("第 %d 次的号不对: %q", i+1, seq)
-		}
-		seen[seq] = true
-	}
-}
 
 // TestBorrowSkipsWhenNotAuto 不写 passive 就一个字节不改，透传承诺不破
 func TestBorrowSkipsWhenNotAuto(t *testing.T) {
@@ -331,5 +292,114 @@ func TestBorrowSkipsWhenNotAuto(t *testing.T) {
 	}
 	if left, _ := r.credits.Left("G"); left != 5 {
 		t.Errorf("没写 passive 却扣了额度，剩 %d", left)
+	}
+}
+
+// TestStampCountsAgainstBudget 后端自己回的那几条也占 5 次的额度
+func TestStampCountsAgainstBudget(t *testing.T) {
+	r := relay()
+	r.credits.Message("groups", "G", "M1")
+
+	for i := 1; i <= 5; i++ {
+		body, _ := r.borrow(call("/v2/groups/G/messages", `{"msg_id":"M1"}`, "auto"))
+		if got := field(t, body, "msg_seq"); got == "" {
+			t.Fatalf("第 %d 次没盖上号", i)
+		}
+	}
+	if left, _ := r.credits.Left("G"); left != 0 {
+		t.Errorf("该剩 0 次，报了 %d", left)
+	}
+
+	// 第 6 次超了上限：摘掉凭据走主动消息，别攥着一张必被拒的发过去
+	body, used := r.borrow(call("/v2/groups/G/messages", `{"msg_id":"M1"}`, "auto"))
+	if got := field(t, body, "msg_id"); got != "" {
+		t.Errorf("用满了还带着凭据: %s", got)
+	}
+	if got := field(t, body, "msg_seq"); got != "" {
+		t.Errorf("用满了还盖号: %s", got)
+	}
+	if used == nil || used.Used {
+		t.Errorf("该如实报这条烧了主动配额: %+v", used)
+	}
+}
+
+// TestBorrowSwapsToAFresherCredential 后端指定的那条用满了，换群里更新的一条
+//
+// 后端在出图，这期间群里又有人说话 —— 那条是新凭据，五次没用过。与其退成主动
+// 消息（要额度、要过审），不如换一条接着免费发。
+func TestBorrowSwapsToAFresherCredential(t *testing.T) {
+	r := relay()
+	r.credits.Message("groups", "G", "M1")
+	for i := 0; i < 5; i++ {
+		r.borrow(call("/v2/groups/G/messages", `{"msg_id":"M1"}`, "auto"))
+	}
+
+	// 群里来了新消息
+	r.credits.Message("groups", "G", "M2")
+
+	body, used := r.borrow(call("/v2/groups/G/messages", `{"msg_id":"M1"}`, "auto"))
+	if got := field(t, body, "msg_id"); got != `"M2"` {
+		t.Errorf("该换成没用过的 M2，给了 %s", got)
+	}
+	if got := field(t, body, "msg_seq"); got != "1" {
+		t.Errorf("M2 第一次该是 1，给了 %s", got)
+	}
+	if used == nil || !used.Used {
+		t.Errorf("换成功了该报 used: %+v", used)
+	}
+}
+
+// TestBorrowFallsBackToActive 一条能用的都没有，摘掉凭据走主动消息
+//
+// 哪怕后端用的是 event.send：它手上那条过期了，robot 也不该让这条消息死在
+// 40054xxx 上 —— 烧配额至少发得出去。
+func TestBorrowFallsBackToActive(t *testing.T) {
+	r := relay()
+
+	body, used := r.borrow(
+		call("/v2/groups/G/messages", `{"content":"图","msg_id":"早没了的"}`, "auto"))
+
+	if got := field(t, body, "msg_id"); got != "" {
+		t.Errorf("该摘掉过期凭据，还留着 %s", got)
+	}
+	if got := field(t, body, "content"); got != `"图"` {
+		t.Errorf("正文被改坏了: %s", got)
+	}
+	if used == nil || used.Used {
+		t.Errorf("该如实报这条烧了主动配额: %+v", used)
+	}
+}
+
+// TestBorrowPrefersKnownOverUnknown robot 重启过，后端手上那条它不认识
+//
+// 不猜。observe 不挑事件类型，后端能有的凭据 robot 都记了；真认不出来只可能是
+// robot 自己重启过。这时候有一条已知的就用已知的，一条都没有就走主动消息 ——
+// 赌一张可能已经死掉的凭据，输了这条消息就没了。
+func TestBorrowPrefersKnownOverUnknown(t *testing.T) {
+	r := relay()
+	r.credits.Message("groups", "G", "重启后收到的")
+
+	body, used := r.borrow(
+		call("/v2/groups/G/messages", `{"msg_id":"重启前的"}`, "auto"))
+
+	if got := field(t, body, "msg_id"); got != `"重启后收到的"` {
+		t.Errorf("该换成 robot 认识的那条，给了 %s", got)
+	}
+	if used == nil || !used.Used {
+		t.Errorf("换成功了该报 used: %+v", used)
+	}
+}
+
+// TestBorrowLeavesBodyAloneWhenNothingToDo 本来就没带凭据、也借不到，一个字节不动
+func TestBorrowLeavesBodyAloneWhenNothingToDo(t *testing.T) {
+	r := relay()
+	raw := `{"content":"广播","msg_type":0}`
+
+	body, used := r.borrow(call("/v2/groups/G/messages", raw, "auto"))
+	if string(body) != raw {
+		t.Errorf("没事可做却改了 body:\n  原 %s\n  后 %s", raw, body)
+	}
+	if used == nil || used.Used {
+		t.Errorf("该报走了主动消息: %+v", used)
 	}
 }
