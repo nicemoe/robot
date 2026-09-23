@@ -71,8 +71,8 @@ func (r *Relay) Handle(frame *qq.Payload) {
 
 // heard 打一行接收日志
 //
-//	群聊：接收 <- 群聊 [群名(群openid)] [用户名(用户openid)] 内容
-//	单聊：接收 <- 单聊 [用户名(用户openid)] 内容
+//	群聊：接收 < 群聊 [群名(群openid)] [用户名(用户openid)] 内容
+//	单聊：接收 < 单聊 [用户名(用户openid)] 内容
 //
 // 收到什么按 INFO 打。这是 robot 的主要工作内容，不打的话出问题时第一个问题
 // 「到底收到没有」就答不了。没有正文的事件（进群退群、开关推送）报事件名。
@@ -86,17 +86,17 @@ func (r *Relay) heard(frame *qq.Payload) {
 		} `json:"author"`
 	}
 	if json.Unmarshal(frame.Data, &body) != nil || body.Content == "" {
-		logs.Info(logs.Bot(), "接收 <- %s %s",
+		logs.Info(logs.Bot(), "接收 < %s %s",
 			frame.Type, logs.Brief(string(frame.Data), 110))
 		return
 	}
 
 	who := label(body.Author.Username, body.Author.ID)
 	if body.GroupOpenID == "" {
-		logs.Info(logs.Bot(), "接收 <- 单聊 [%s] %s", who, body.Content)
+		logs.Info(logs.Bot(), "接收 < 单聊 [%s] %s", who, body.Content)
 		return
 	}
-	logs.Info(logs.Bot(), "接收 <- 群聊 [%s] [%s] %s",
+	logs.Info(logs.Bot(), "接收 < 群聊 [%s] [%s] %s",
 		label(r.book.Name(body.GroupOpenID), body.GroupOpenID), who, body.Content)
 }
 
@@ -349,8 +349,8 @@ func text(raw json.RawMessage) string {
 
 // sent 打一行发送日志
 //
-//	群聊：发送 -> 群聊 [群名(群openid)] [机器人名(机器人openid)] [被动 SEQ=2] 内容
-//	单聊：发送 -> 单聊 [对方openid] [主动] 内容
+//	群聊：发送 > 群聊 [群名(群openid)] [机器人名(机器人openid)] [被动 SEQ=2] 内容
+//	单聊：发送 > 单聊 [对方openid] [主动] 内容
 //
 // 主动还是被动要标出来 —— 被动是免费的，主动烧额度还要过审，出问题时这是第一个
 // 要看的东西。被动的带上第几次回复，那关系到 5 次额度还剩多少。
@@ -362,10 +362,10 @@ func (r *Relay) sent(kind, scene string, raw json.RawMessage, used *wire.Passive
 	body := how + " " + payload(raw)
 
 	if kind != "groups" {
-		logs.Info(logs.Bot(), "发送 -> 单聊 [%s] %s", scene, body)
+		logs.Info(logs.Bot(), "发送 > 单聊 [%s] %s", scene, body)
 		return
 	}
-	logs.Info(logs.Bot(), "发送 -> 群聊 [%s] [%s] %s",
+	logs.Info(logs.Bot(), "发送 > 群聊 [%s] [%s] %s",
 		label(r.book.Name(scene), scene), label(logs.Bot(), r.self.OpenID()), body)
 }
 
