@@ -61,7 +61,7 @@ func (r *Relay) Handle(frame *qq.Payload) {
 		return
 	}
 
-	logs.Info("事件", "%s", summary(frame))
+	r.heard(frame)
 	r.observe(frame)
 
 	if err := r.down.Send(wire.NewEvent(frame)); err != nil {
@@ -69,11 +69,14 @@ func (r *Relay) Handle(frame *qq.Payload) {
 	}
 }
 
-// summary 把一帧折成一行给人看的话
+// heard 打一行接收日志
+//
+//	群聊：接收 <- 群聊 [群名(群openid)] [用户名(用户openid)] 内容
+//	单聊：接收 <- 单聊 [用户名(用户openid)] 内容
 //
 // 收到什么按 INFO 打。这是 robot 的主要工作内容，不打的话出问题时第一个问题
-// 「到底收到没有」就答不了。
-func summary(frame *qq.Payload) string {
+// 「到底收到没有」就答不了。没有正文的事件（进群退群、开关推送）报事件名。
+func (r *Relay) heard(frame *qq.Payload) {
 	var body struct {
 		GroupOpenID string `json:"group_openid"`
 		Content     string `json:"content"`
@@ -83,20 +86,26 @@ func summary(frame *qq.Payload) string {
 		} `json:"author"`
 	}
 	if json.Unmarshal(frame.Data, &body) != nil || body.Content == "" {
-		return fmt.Sprintf("%s %s", frame.Type, logs.Brief(string(frame.Data), 120))
+		logs.Info(logs.Bot(), "接收 <- %s %s",
+			frame.Type, logs.Brief(string(frame.Data), 110))
+		return
 	}
 
-	where := "单聊"
-	if body.GroupOpenID != "" {
-		where = "群 " + short(body.GroupOpenID)
+	who := label(body.Author.Username, body.Author.ID)
+	if body.GroupOpenID == "" {
+		logs.Info(logs.Bot(), "接收 <- 单聊 [%s] %s", who, body.Content)
+		return
 	}
+	logs.Info(logs.Bot(), "接收 <- 群聊 [%s] [%s] %s",
+		label(r.book.Name(body.GroupOpenID), body.GroupOpenID), who, body.Content)
+}
 
-	who := body.Author.Username
-	if who == "" {
-		who = short(body.Author.ID)
+// label 折成 `名字(openid)`，没名字就只有 openid
+func label(name, openid string) string {
+	if name == "" {
+		return openid
 	}
-
-	return fmt.Sprintf("%s %s %s: %s", frame.Type, where, who, body.Content)
+	return fmt.Sprintf("%s(%s)", name, openid)
 }
 
 // short openid 太长，日志里取前八位就够认人
@@ -228,8 +237,7 @@ func (r *Relay) Dispatch(ctx context.Context, call *wire.Call) *wire.Result {
 			call.Method, call.Path, resp.Status, logs.Brief(string(resp.Body), 120))
 
 	case scene != "":
-		logs.Info("发送", "%s %s ← %s", kind, short(scene),
-			logs.Brief(string(call.Body), 100))
+		r.sent(kind, scene, call.Body, used)
 
 	default:
 		logs.Debug("调用", "%s %s → HTTP %d", call.Method, call.Path, resp.Status)
@@ -337,6 +345,72 @@ func text(raw json.RawMessage) string {
 		return ""
 	}
 	return out
+}
+
+// sent 打一行发送日志
+//
+//	群聊：发送 -> 群聊 [群名(群openid)] [机器人名(机器人openid)] [被动 SEQ=2] 内容
+//	单聊：发送 -> 单聊 [对方openid] [主动] 内容
+//
+// 主动还是被动要标出来 —— 被动是免费的，主动烧额度还要过审，出问题时这是第一个
+// 要看的东西。被动的带上第几次回复，那关系到 5 次额度还剩多少。
+func (r *Relay) sent(kind, scene string, raw json.RawMessage, used *wire.Passive) {
+	how := "[主动]"
+	if used != nil && used.Used {
+		how = fmt.Sprintf("[被动 SEQ=%d]", used.Seq)
+	}
+	body := how + " " + payload(raw)
+
+	if kind != "groups" {
+		logs.Info(logs.Bot(), "发送 -> 单聊 [%s] %s", scene, body)
+		return
+	}
+	logs.Info(logs.Bot(), "发送 -> 群聊 [%s] [%s] %s",
+		label(r.book.Name(scene), scene), label(logs.Bot(), r.self.OpenID()), body)
+}
+
+// payload 这次发了什么，日志用
+//
+// robot 是透传的，手上只有原始 JSON，所以按 msg_type 认一下：富媒体标 [图片]、
+// markdown 没正文就标模板 id，别在日志里印一整坨 base64 或者 file_info。
+func payload(raw json.RawMessage) string {
+	var body struct {
+		MsgType  int    `json:"msg_type"`
+		Content  string `json:"content"`
+		Markdown *struct {
+			Content          string `json:"content"`
+			CustomTemplateID string `json:"custom_template_id"`
+		} `json:"markdown"`
+		Keyboard json.RawMessage `json:"keyboard"`
+		Media    json.RawMessage `json:"media"`
+	}
+	if json.Unmarshal(raw, &body) != nil {
+		return logs.Brief(string(raw), 80)
+	}
+
+	unit, text := "", body.Content
+	if body.Markdown != nil {
+		unit = "[markdown]"
+		if len(body.Keyboard) > 0 {
+			unit = "[markdown+按钮]"
+		}
+		if text = body.Markdown.Content; text == "" {
+			text = body.Markdown.CustomTemplateID
+		}
+	}
+	if len(body.Media) > 0 {
+		unit += "[图片]"
+	}
+
+	brief := logs.Brief(text, 80)
+	switch {
+	case unit == "":
+		return brief
+	case brief == "":
+		return unit
+	default:
+		return unit + " " + brief
+	}
 }
 
 // target 从接口路径里认出这是发给哪个会话

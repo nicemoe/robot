@@ -297,6 +297,7 @@ func (g *Gateway) online(data json.RawMessage) {
 	g.ready = true
 	g.mu.Unlock()
 
+	logs.SetBot(info.User.Username)
 	logs.Info("网关", "%s (%s) 已就绪", info.User.Username, info.User.ID)
 	if g.notify != nil {
 		g.notify(true, "")

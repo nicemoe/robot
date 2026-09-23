@@ -75,13 +75,14 @@ func sweep(ctx context.Context, credits *book.Credits, every time.Duration) {
 
 // run 三件事一起跑：收 QQ 的事件、连后端、定期把群名册落盘
 func run(cfg *config.Config) error {
+	logs.SetBot(cfg.AppID)
 	logs.Info("启动", "robot %s，app_id=%s", version, cfg.AppID)
 
 	sub, err := qq.Subscribe(cfg.Events)
 	if err != nil {
 		return err
 	}
-	logs.Info("启动", "订了 %d 个事件，intents=0x%X: %s",
+	logs.Debug("启动", "订了 %d 个事件，intents=0x%X: %s",
 		len(sub.Names()), sub.Intents, strings.Join(sub.Names(), " "))
 
 	roster, err := book.Open(filepath.Join(cfg.DataDir, "groups.json"))

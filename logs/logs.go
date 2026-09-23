@@ -1,4 +1,7 @@
-// Package logs 带级别的日志：[时间] [级别] 标签 | 内容
+// Package logs 带级别的日志：[时间] [级别] 主体 | 内容
+//
+// 「主体」是这条日志说的是谁：系统级的就写分类词（启动 / 网关 / 后端 / 名册 /
+// 身份 / 调用），跟具体机器人收发有关的用机器人显示名。
 //
 // 同时写控制台和按天切分的文件。
 package logs
@@ -48,6 +51,7 @@ type sink struct {
 	level Level
 	dir   string
 	keep  int
+	bot   string
 
 	day  string
 	file *os.File
@@ -61,6 +65,23 @@ func Setup(level, dir string, keep int) {
 	defer out.mu.Unlock()
 
 	out.level, out.dir, out.keep = Parse(level), dir, keep
+}
+
+// SetBot 记下机器人的显示名。启动时先拿 app_id 顶着，网关就绪后换成真名
+func SetBot(name string) {
+	out.mu.Lock()
+	defer out.mu.Unlock()
+
+	if name != "" {
+		out.bot = name
+	}
+}
+
+// Bot 当前的机器人显示名，收发日志拿它当主体
+func Bot() string {
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	return out.bot
 }
 
 // Close 关掉日志文件，跟进程退出配对
