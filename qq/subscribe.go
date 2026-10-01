@@ -33,10 +33,6 @@ var table = map[string]int{
 	"GROUP_DEL_ROBOT":          IntentGroupAndC2C, // 机器人被移出群，名册靠它划掉
 	"FRIEND_ADD":               IntentGroupAndC2C, // 用户添加机器人
 	"FRIEND_DEL":               IntentGroupAndC2C, // 用户删除机器人
-	"GROUP_MSG_REJECT":         IntentGroupAndC2C, // 群管理关掉了主动消息推送
-	"GROUP_MSG_RECEIVE":        IntentGroupAndC2C, // 群管理打开了主动消息推送
-	"C2C_MSG_REJECT":           IntentGroupAndC2C, // 用户在资料卡关掉了主动消息
-	"C2C_MSG_RECEIVE":          IntentGroupAndC2C, // 用户在资料卡打开了主动消息
 	"SUBSCRIBE_MESSAGE_STATUS": IntentGroupAndC2C, // 订阅消息模板的授权状态变了
 
 	// ── GROUP_MEMBER_EVENT (1<<24) 要申请 ──
