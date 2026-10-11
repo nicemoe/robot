@@ -100,6 +100,9 @@ func (c *Credits) remember(one *credit, scene string) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if _, exists := c.byID[one.id()]; exists {
+		return
+	}
 	c.latest[scene] = one
 	c.byID[one.id()] = one
 }

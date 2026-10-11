@@ -181,3 +181,44 @@ func TestSweepKeepsBackendReplyableCredential(t *testing.T) {
 		t.Error("旧凭据被扫掉了，后端回它就只能走主动消息")
 	}
 }
+
+func TestDuplicateCredentialPreservesBudget(t *testing.T) {
+	for _, event := range []bool{false, true} {
+		credits := NewCredits()
+		remember := credits.Message
+		if event {
+			remember = credits.Event
+		}
+		remember("groups", "G", "M1")
+		original := credits.byID["M1"]
+		original.when = time.Now().Add(-time.Minute)
+		when := original.when
+		for want := 1; want <= groupLimit; want++ {
+			remember("groups", "G", "M1")
+			if seq := credits.Stamp("M1"); seq != want {
+				t.Fatalf("event=%v: seq=%d, want %d", event, seq, want)
+			}
+		}
+		remember("groups", "G", "M1")
+		if seq := credits.Stamp("M1"); seq != 0 {
+			t.Fatalf("event=%v: exhausted credential returned seq=%d", event, seq)
+		}
+		if credits.byID["M1"] != original || !original.when.Equal(when) {
+			t.Fatalf("event=%v: duplicate replaced or refreshed credential", event)
+		}
+	}
+}
+
+func TestDuplicateOldMessageKeepsLatest(t *testing.T) {
+	credits := NewCredits()
+	credits.Message("groups", "G", "M1")
+	credits.Stamp("M1")
+	credits.Message("groups", "G", "M2")
+	credits.Message("groups", "G", "M1")
+	if msgID, _, seq := credits.Take("G"); msgID != "M2" || seq != 1 {
+		t.Fatalf("latest = %q/%d, want M2/1", msgID, seq)
+	}
+	if seq := credits.Stamp("M1"); seq != 2 {
+		t.Fatalf("old message seq=%d, want 2", seq)
+	}
+}
