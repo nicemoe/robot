@@ -28,13 +28,16 @@ QQ 官方  ←──WSS──→  robot  ──反向 WebSocket──→  你的
 robot 连后端时带这几个头：
 
 ```
-X-Bot-Id:      <app_id>
+X-Bot-Id:      <config.bot_id>
 X-Protocol:    robot/1
 Authorization: Bearer <access_token>     # 配了才带
 User-Agent:    robot/<version>
 ```
 
 一帧一个 JSON 对象，不分片、不压缩。
+
+`bot_id` 是配置中必填的机器人实际账号，与开放平台的 `app_id` 不同。
+连接头 `X-Bot-Id` 和 `ready.data.bot` 都使用这个账号；`app_id` 继续用于 QQ 鉴权。
 
 ## 帧
 

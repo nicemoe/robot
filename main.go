@@ -42,7 +42,7 @@ func main() {
 			log.Fatalf("cannot write %s: %v", *conf, err)
 		}
 		log.Fatalf("no config found, wrote a template to %s, "+
-			"fill in app_id and client_secret then run again", *conf)
+			"fill in bot_id, app_id and client_secret then run again", *conf)
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -75,8 +75,8 @@ func sweep(ctx context.Context, credits *book.Credits, every time.Duration) {
 
 // run 三件事一起跑：收 QQ 的事件、连后端、定期把群名册落盘
 func run(cfg *config.Config) error {
-	logs.SetBot(cfg.AppID)
-	logs.Info("启动", "robot %s，app_id=%s", version, cfg.AppID)
+	logs.SetBot(cfg.BotID)
+	logs.Info("开始", "ver=%s, bot=%s", version, cfg.BotID)
 
 	sub, err := qq.Subscribe(cfg.Events)
 	if err != nil {
@@ -89,7 +89,7 @@ func run(cfg *config.Config) error {
 	if err != nil {
 		return fmt.Errorf("read group book: %w", err)
 	}
-	logs.Info("名册", "共计 %d 个群", len(roster.List()))
+	logs.Info("统计", "共计 %d 个群", len(roster.List()))
 
 	self := book.OpenIdentity(filepath.Join(cfg.DataDir, "bot.json"), cfg.AppID)
 	client := qq.New(cfg)
@@ -101,7 +101,7 @@ func run(cfg *config.Config) error {
 
 	relay.down = wire.New(wire.Options{
 		URL:         cfg.Backend.URL,
-		BotID:       cfg.AppID,
+		BotID:       cfg.BotID,
 		Token:       cfg.Backend.AccessToken,
 		Buffer:      cfg.Backend.Buffer,
 		Concurrency: cfg.Backend.Concurrency,
@@ -110,7 +110,7 @@ func run(cfg *config.Config) error {
 	ready := func() {
 		name, id := relay.gateway.Self()
 		if err := relay.down.Send(wire.Ready(map[string]any{
-			"bot": cfg.AppID, "name": name, "gateway_id": id,
+			"bot": cfg.BotID, "name": name, "gateway_id": id,
 			"openid": self.OpenID(), "version": version,
 		})); err != nil {
 			logs.Error("启动", "ready 帧发不出去: %v", err)

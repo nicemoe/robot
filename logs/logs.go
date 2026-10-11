@@ -67,7 +67,7 @@ func Setup(level, dir string, keep int) {
 	out.level, out.dir, out.keep = Parse(level), dir, keep
 }
 
-// SetBot 记下机器人的显示名。启动时先拿 app_id 顶着，网关就绪后换成真名
+// SetBot 记下机器人的显示名。启动时先拿 bot_id 顶着，网关就绪后换成真名
 func SetBot(name string) {
 	out.mu.Lock()
 	defer out.mu.Unlock()

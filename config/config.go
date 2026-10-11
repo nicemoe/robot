@@ -34,6 +34,8 @@ type Log struct {
 
 // Config 整份配置
 type Config struct {
+	// 机器人账号，用于向后端标识机器人，与开放平台 app_id 不同。
+	BotID        string `yaml:"bot_id"`
 	AppID        string `yaml:"app_id"`
 	ClientSecret string `yaml:"client_secret"`
 	// 订阅哪些事件，写官方的事件名。intent 位 robot 查表算，不用你操心
@@ -71,6 +73,9 @@ func Load(path string) (*Config, error) {
 
 	if cfg.AppID == "" || cfg.ClientSecret == "" {
 		return nil, fmt.Errorf("app_id and client_secret must not be empty")
+	}
+	if cfg.BotID == "" {
+		return nil, fmt.Errorf("bot_id must not be empty: set the robot account ID, not app_id")
 	}
 	if cfg.Backend.URL == "" {
 		return nil, fmt.Errorf("backend.url must not be empty")

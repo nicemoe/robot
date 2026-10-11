@@ -110,7 +110,7 @@ func (c *Client) once(ctx context.Context) error {
 		conn.Close()
 	}()
 
-	logs.Info("后端", "已连上 %s", c.url)
+	logs.Info("服务", "已连上 %s", c.url)
 	if err := c.attach(conn); err != nil {
 		return err
 	}
