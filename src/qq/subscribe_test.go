@@ -57,16 +57,26 @@ func TestRejectsEmpty(t *testing.T) {
 	}
 }
 
-func TestTableCoversTheFourIntents(t *testing.T) {
+func TestTableCoversTheThreeIntents(t *testing.T) {
 	// 表里不该混进频道那套：robot 只管群聊和单聊
 	allowed := map[int]bool{
 		IntentGroupMember: true, IntentGroupAndC2C: true,
-		IntentInteraction: true, IntentMessageAudit: true,
+		IntentInteraction: true,
 	}
 
 	for name, intent := range table {
 		if !allowed[intent] {
-			t.Errorf("%s 的 intent 是 0x%X，不在群聊/单聊那四个位里", name, intent)
+			t.Errorf("%s 的 intent 是 0x%X，不在群聊/单聊那三个位里", name, intent)
+		}
+	}
+	for _, removed := range []string{"MESSAGE_AUDIT_PASS", "MESSAGE_AUDIT_REJECT"} {
+		if _, ok := table[removed]; ok {
+			t.Errorf("频道事件 %s 不应保留在表里", removed)
+		}
+	}
+	for _, added := range []string{"GROUP_MSG_REJECT", "GROUP_MSG_RECEIVE", "C2C_MSG_REJECT", "C2C_MSG_RECEIVE"} {
+		if table[added] != IntentGroupAndC2C {
+			t.Errorf("%s 的 intent = 0x%X，该是 0x%X", added, table[added], IntentGroupAndC2C)
 		}
 	}
 }

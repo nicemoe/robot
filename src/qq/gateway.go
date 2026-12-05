@@ -12,13 +12,10 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"robot/logs"
+	"robot/src/logs"
 )
 
-// 网关 op 码
-//
-// 12（HTTP Callback ACK）和 13（回调地址验证）是 webhook 专用的，robot 只走 WSS，
-// 这两个永远不会出现。
+// 网关 WebSocket 操作码。
 const (
 	opDispatch       = 0
 	opHeartbeat      = 1
@@ -30,19 +27,59 @@ const (
 	opHeartbeatACK   = 11
 )
 
-// errReconnect 服务端主动要求重连。它在做负载均衡或滚动更新，不是故障
+// errReconnect 表示服务端要求立即重新连接。
 var errReconnect = errors.New("server requested reconnect")
 
-// Payload 网关收发的帧，上下行同一个结构
-//
-// 字段名就是 QQ 的。转发给后端时整个原样带过去 —— 包括最外层的 `id`，通知类事件
-// 被动回复要的 `event_id` 就是它，不在 `d` 里面。
+// Payload 保存完整网关帧，并提供路由和会话管理使用的字段。
 type Payload struct {
 	ID   string          `json:"id,omitempty"`
 	OP   int             `json:"op"`
 	Data json.RawMessage `json:"d,omitempty"`
 	Seq  uint32          `json:"s,omitempty"`
 	Type string          `json:"t,omitempty"`
+	raw  json.RawMessage
+}
+
+// UnmarshalJSON 解析 data 中的网关字段，同时保存完整载荷。
+func (p *Payload) UnmarshalJSON(data []byte) error {
+	type fields Payload
+	var frame fields
+	if err := json.Unmarshal(data, &frame); err != nil {
+		return err
+	}
+	*p = Payload(frame)
+	p.raw = append(json.RawMessage(nil), data...)
+	return nil
+}
+
+// MarshalJSON 转发收到的完整载荷，或编码本地构造的帧。
+func (p Payload) MarshalJSON() ([]byte, error) {
+	if p.raw != nil {
+		return p.raw, nil
+	}
+	type fields Payload
+	return json.Marshal(fields(p))
+}
+
+// WithData 返回替换了 d 的副本，并保留网关帧的其余字段。
+func (p Payload) WithData(data json.RawMessage) (*Payload, error) {
+	p.Data = data
+	if p.raw != nil {
+		var frame map[string]json.RawMessage
+		if err := json.Unmarshal(p.raw, &frame); err != nil {
+			return nil, err
+		}
+		if frame == nil {
+			return nil, errors.New("null gateway frame")
+		}
+		frame["d"] = data
+		raw, err := json.Marshal(frame)
+		if err != nil {
+			return nil, err
+		}
+		p.raw = raw
+	}
+	return &p, nil
 }
 
 // Handler 收到一个事件，frame 是原样的下行帧
@@ -58,46 +95,50 @@ type Gateway struct {
 	handle  Handler
 	notify  State
 
-	// session 和 seq 留着断线后 resume，被 InvalidSession 清掉就重新 identify。
-	// seq 是原子的：pump 写它，beat 在另一条 goroutine 里读
+	// session 和 seq 用于断线续连，seq 由读循环更新、心跳任务读取。
 	session string
 	seq     atomic.Uint32
-	// 上一次是异常断开。续连成功要不要出声看它 —— 服务端例行要求的重连很频繁，
-	// 那种成功了不值得打扰人；异常断开之后不给个「连回来了」却会让人以为还挂着
+	// broke 标记上次是否异常断开。
 	broke bool
 
 	mu     sync.Mutex
-	conn   *websocket.Conn
 	ready  bool
 	name   string
 	selfID string
 }
 
-// NewGateway 建一条网关连接，intents 决定订哪些事件
-func NewGateway(client *Client, intents int, handle Handler, notify State) *Gateway {
-	return &Gateway{client: client, intents: intents, handle: handle, notify: notify}
+// NewGateway 使用 client 请求接口，订阅 intents，由 handle 接收事件、notify 接收连接状态。
+func NewGateway(
+	client *Client,
+	intents int,
+	handle Handler,
+	notify State,
+) *Gateway {
+	return &Gateway{
+		client:  client,
+		intents: intents,
+		handle:  handle,
+		notify:  notify,
+	}
 }
 
-// Run 连上去收事件，断线重连，直到 ctx 取消
-//
-// 服务端主动要求的重连（op 7）不退避，异常断开按 delay 退避。
+// Run 保持网关连接，异常时等待 delay 重试，ctx 取消时退出。
 func (g *Gateway) Run(ctx context.Context, delay time.Duration) error {
 	for {
 		err := g.once(ctx)
+		g.down(err)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-
-		g.down(err)
 
 		wait := delay
 		switch {
 		case errors.Is(err, errReconnect):
 			wait = 0
-			logs.Debug("网关", "服务端要求重连，立刻续连")
+			logs.Debug("网关", "服务端要求重连，立即续连")
 		case err != nil:
 			g.broke = true
-			logs.Warn("网关", "断开: %v，%s 后重连", err, delay)
+			logs.Warn("网关", "连接断开: %v，%s 后重连", err, delay)
 		}
 
 		select {
@@ -152,17 +193,20 @@ func (g *Gateway) once(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("dial %s: %w", address, err)
 	}
-	defer conn.Close()
-
-	// ReadJSON 是阻塞的、不认 ctx，关服时得把连接关掉才叫得醒它
-	go func() {
-		<-ctx.Done()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	var beatDone chan struct{}
+	defer func() {
+		stop()
+		cancel()
 		conn.Close()
+		if beatDone != nil {
+			<-beatDone
+		}
 	}()
 
-	g.mu.Lock()
-	g.conn = conn
-	g.mu.Unlock()
+	if err := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		return err
+	}
 
 	hello, err := receive(conn)
 	if err != nil {
@@ -179,22 +223,25 @@ func (g *Gateway) once(ctx context.Context) error {
 		return err
 	}
 
-	if err := g.handshake(ctx); err != nil {
+	interval := time.Duration(greeting.HeartbeatInterval) * time.Millisecond
+	if interval <= 0 {
+		return fmt.Errorf("invalid heartbeat_interval: %d", greeting.HeartbeatInterval)
+	}
+	if err := g.handshake(ctx, conn); err != nil {
 		return err
 	}
 
-	interval := time.Duration(greeting.HeartbeatInterval) * time.Millisecond
-	if interval <= 0 {
-		interval = 30 * time.Second
-	}
-
-	go g.beat(ctx, interval)
+	beatDone = make(chan struct{})
+	go func() {
+		defer close(beatDone)
+		g.beat(ctx, conn, interval)
+	}()
 
 	return g.pump(conn, interval)
 }
 
 // handshake 有会话就续，没有就重新鉴权
-func (g *Gateway) handshake(ctx context.Context) error {
+func (g *Gateway) handshake(ctx context.Context, conn *websocket.Conn) error {
 	token, err := g.client.Token(ctx)
 	if err != nil {
 		return err
@@ -202,28 +249,23 @@ func (g *Gateway) handshake(ctx context.Context) error {
 	bearer := "QQBot " + token
 
 	if g.session != "" {
-		logs.Debug("网关", "续连 session=%s seq=%d", g.session, g.seq.Load())
-		return g.send(opResume, map[string]any{
+		logs.Debug("网关", "发起续连 (session=%s, seq=%d)", g.session, g.seq.Load())
+		return g.send(conn, opResume, map[string]any{
 			"token":      bearer,
 			"session_id": g.session,
 			"seq":        g.seq.Load(),
 		})
 	}
 
-	logs.Debug("网关", "鉴权 intents=%d", g.intents)
-	return g.send(opIdentify, map[string]any{
+	logs.Debug("网关", "发起鉴权 (0x%X)", g.intents)
+	return g.send(conn, opIdentify, map[string]any{
 		"token":   bearer,
 		"intents": g.intents,
 		"shard":   []int{0, 1},
 	})
 }
 
-// pump 读循环，读到连接出错为止
-//
-// 每读到一帧就把读超时往后推两个心跳间隔。
-//
-// 每帧和每次心跳 ACK 都打一行 DEBUG：排查「连着却收不到事件」时，那两行是唯一
-// 能证明连接还活着、以及看清 QQ 到底发了什么的东西。
+// pump 从 conn 接收事件，读超时为两个心跳间隔 interval。
 func (g *Gateway) pump(conn *websocket.Conn, interval time.Duration) error {
 	idle := 2 * interval
 
@@ -237,22 +279,28 @@ func (g *Gateway) pump(conn *websocket.Conn, interval time.Duration) error {
 			return err
 		}
 
-		logs.Debug("网关", "收到 op=%d t=%q s=%d id=%q", frame.OP, frame.Type, frame.Seq, frame.ID)
+		logs.Debug("网关", "收到帧 (op=%d, t=%q, s=%d, id=%q)", frame.OP, frame.Type, frame.Seq, frame.ID)
 
 		switch frame.OP {
 		case opDispatch:
-			g.seq.Store(frame.Seq)
+			if frame.Seq > 0 {
+				g.seq.Store(frame.Seq)
+			}
 			switch frame.Type {
 			case "READY":
-				g.online(frame.Data)
+				if err := g.online(frame.Data); err != nil {
+					return err
+				}
 			case "RESUMED":
 				g.resumed()
 			default:
-				g.handle(frame)
+				if g.handle != nil {
+					g.handle(frame)
+				}
 			}
 
 		case opHeartbeatACK:
-			logs.Debug("网关", "心跳 ACK，seq=%d", g.seq.Load())
+			logs.Debug("网关", "心跳应答 (seq=%d)", g.seq.Load())
 
 		case opReconnect:
 			return errReconnect
@@ -266,20 +314,17 @@ func (g *Gateway) pump(conn *websocket.Conn, interval time.Duration) error {
 				return fmt.Errorf("resume rejected, will re-identify")
 			}
 
-			logs.Error("网关", "鉴权被拒(op 9)，当前 intents=0x%X。"+
-				"最常见的原因是订了没获批的 intent —— 群成员进出(1<<24)、全量群消息"+
-				"都要平台单独审批。没批就订的后果是**整条连接建不起来**，"+
-				"不是只收不到那一类事件。去配置里把没批的位去掉再试", g.intents)
+			logs.Error("网关", "鉴权被拒 (0x%X)", g.intents)
 			return fmt.Errorf("identify rejected, check intents")
 
 		default:
-			logs.Debug("网关", "未处理的 op=%d", frame.OP)
+			logs.Debug("网关", "未处理的指令 (op=%d)", frame.OP)
 		}
 	}
 }
 
 // online 记下 session_id，断线后靠它续连
-func (g *Gateway) online(data json.RawMessage) {
+func (g *Gateway) online(data json.RawMessage) error {
 	var info struct {
 		SessionID string `json:"session_id"`
 		User      struct {
@@ -288,20 +333,26 @@ func (g *Gateway) online(data json.RawMessage) {
 		} `json:"user"`
 	}
 	if err := json.Unmarshal(data, &info); err != nil {
-		logs.Error("网关", "READY 载荷解析失败: %v", err)
-		return
+		return fmt.Errorf("decode READY: %w", err)
 	}
 
+	if info.SessionID == "" || info.User.ID == "" {
+		return fmt.Errorf("READY is missing session_id or user.id")
+	}
+
+	g.session = info.SessionID
+	g.broke = false
+
 	g.mu.Lock()
-	g.session, g.name, g.selfID = info.SessionID, info.User.Username, info.User.ID
+	g.name, g.selfID = info.User.Username, info.User.ID
 	g.ready = true
 	g.mu.Unlock()
 
-	logs.SetBot(info.User.Username)
 	logs.Info("网关", "%s (%s) 已就绪", info.User.Username, info.User.ID)
 	if g.notify != nil {
 		g.notify(true, "")
 	}
+	return nil
 }
 
 // resumed 续连成功
@@ -312,7 +363,7 @@ func (g *Gateway) resumed() {
 
 	if g.broke {
 		g.broke = false
-		logs.Info("网关", "续连成功，断开期间的消息会补回来")
+		logs.Info("网关", "续连成功，正在同步遗漏事件")
 	} else {
 		logs.Debug("网关", "续连成功")
 	}
@@ -322,7 +373,7 @@ func (g *Gateway) resumed() {
 }
 
 // beat 按服务端给的间隔发心跳，带上收到的最后一个序号
-func (g *Gateway) beat(ctx context.Context, interval time.Duration) {
+func (g *Gateway) beat(ctx context.Context, conn *websocket.Conn, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -331,26 +382,25 @@ func (g *Gateway) beat(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := g.send(opHeartbeat, g.seq.Load()); err != nil {
+			if err := g.send(conn, opHeartbeat, g.seq.Load()); err != nil {
+				conn.Close()
 				return
 			}
 		}
 	}
 }
 
-// send 发一帧，gorilla 不许并发写，这里串起来
-func (g *Gateway) send(op int, data any) error {
+// send 向 conn 写入操作码 op 和载荷 data，握手完成后由心跳任务独占写入。
+func (g *Gateway) send(conn *websocket.Conn, op int, data any) error {
 	raw, err := json.Marshal(data)
 	if err != nil {
 		return err
 	}
 
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.conn == nil {
-		return fmt.Errorf("gateway is not connected")
+	if err := conn.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		return err
 	}
-	return g.conn.WriteJSON(Payload{OP: op, Data: raw})
+	return conn.WriteJSON(Payload{OP: op, Data: raw})
 }
 
 // address 问一次网关地址
