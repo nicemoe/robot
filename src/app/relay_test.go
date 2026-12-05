@@ -740,10 +740,6 @@ func TestApplyIdentityNotifiesReadyOnceOnChange(t *testing.T) {
 		}
 		defer conn.Close()
 
-		select {
-		case connected <- struct{}{}:
-		default:
-		}
 		for {
 			var notice wire.Notice
 			if err := conn.ReadJSON(&notice); err != nil {
@@ -762,6 +758,13 @@ func TestApplyIdentityNotifiesReadyOnceOnChange(t *testing.T) {
 		URL:   "ws" + strings.TrimPrefix(server.URL, "http"),
 		BotID: "4010369089",
 	}, nil)
+	down.Greet(func() []any {
+		select {
+		case connected <- struct{}{}:
+		default:
+		}
+		return nil
+	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -840,10 +843,6 @@ func TestHandleLearnsIdentityFromMentionBeforeForwardingEvent(t *testing.T) {
 		}
 		defer conn.Close()
 
-		select {
-		case connected <- struct{}{}:
-		default:
-		}
 		for {
 			_, raw, err := conn.ReadMessage()
 			if err != nil {
@@ -869,6 +868,13 @@ func TestHandleLearnsIdentityFromMentionBeforeForwardingEvent(t *testing.T) {
 		URL:   "ws" + strings.TrimPrefix(server.URL, "http"),
 		BotID: "4010369089",
 	}, nil)
+	down.Greet(func() []any {
+		select {
+		case connected <- struct{}{}:
+		default:
+		}
+		return nil
+	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
